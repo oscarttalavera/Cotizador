@@ -338,7 +338,7 @@ function configurarTarifas() {
     ['2. Menú Cotizador → Publicar cambios. Se validan los datos; si hay errores, te dice qué corregir y no publica nada.'],
     ['3. Para quitar un material, acabado o entrega sin borrarlo, desmarca "Activo".'],
     ['4. Materiales → columna Colores: nombres separados por coma, tal como están en la pestaña Colores (p. ej. "Negro, Blanco").'],
-    ['5. Colores → Hex: formato #RRGGBB (p. ej. #1D5F8A). El recuadro se pinta del color al publicar.'],
+    ['5. Colores: pinta la celda de la columna Hex con el color que quieras (relleno de celda); al publicar se escribe su código #RRGGBB. Si no tiene relleno, se usa el código escrito (p. ej. #1D5F8A). Para cambiar un color escribiendo el código, primero quita el relleno de esa celda.'],
     ['6. Porcentajes: escríbelos con el signo % (p. ej. 5%). Descuentos: la primera fila debe ser "Desde 1 pieza".'],
     ['7. Tecnología: fdm (filamento) o sla (resina). Cada tecnología debe tener al menos un material activo.'],
     ['8. No cambies los títulos de la fila 1 ni los nombres de las pestañas.'],
@@ -432,14 +432,29 @@ function construirTarifasDeHoja() {
     datos[n] = t.filas;
   });
   if (errores.length) return { errores, tarifas: null };
+  aplicarRellenoColores(ss, datos.Colores);
   const r = armarTarifas(datos);
-  if (!r.errores.length) pintarColores(ss, datos.Colores);
+  if (!r.errores.length) sincronizarColores(ss, datos.Colores);
   return r;
 }
 
-function pintarColores(ss, colores) {
+/** El color de relleno de la celda Hex manda; si no tiene relleno, se usa el hex escrito. */
+function aplicarRellenoColores(ss, colores) {
   const sh = ss.getSheetByName('Colores');
-  colores.forEach((c) => sh.getRange(c._fila, 2).setBackground(String(c.Hex).trim()));
+  colores.forEach((c) => {
+    const bg = String(sh.getRange(c._fila, 2).getBackground()).toLowerCase();
+    if (/^#[0-9a-f]{6}$/.test(bg) && bg !== '#ffffff') c.Hex = bg.toUpperCase();
+  });
+}
+
+/** Escribe el hex en la celda y la pinta, con texto legible según el brillo del color. */
+function sincronizarColores(ss, colores) {
+  const sh = ss.getSheetByName('Colores');
+  colores.forEach((c) => {
+    const hex = String(c.Hex).trim().toUpperCase();
+    const lum = (parseInt(hex.substr(1, 2), 16) * 299 + parseInt(hex.substr(3, 2), 16) * 587 + parseInt(hex.substr(5, 2), 16) * 114) / 1000;
+    sh.getRange(c._fila, 2).setValue(hex).setBackground(hex).setFontColor(lum > 140 ? '#000000' : '#FFFFFF');
+  });
 }
 
 /** Función pura: valida y convierte los datos de las pestañas al formato CONFIG de la página. */
