@@ -117,3 +117,30 @@ Meta cobra por conversación iniciada por la empresa (en México, unos centavos 
 - El cliente puede elegir la cara base haciendo clic sobre la pieza, o volver a la orientación del archivo.
 - La orientación elegida llega en el correo y en la hoja (*sugerida*, *elegida por el cliente* o *la del archivo*), para que el equipo sepa si el cliente la cambió.
 - Para piezas que trabajan a esfuerzo, el formulario invita al cliente a indicarlo en las notas: la orientación por resistencia no siempre coincide con la más económica.
+
+---
+
+## 7. Tarifas editables (materiales, colores, precios)
+
+Materiales, colores, acabados, descuentos, entregas, IVA, cargo de preparación y pedido mínimo se editan en una hoja de Google, sin tocar el código. Los volúmenes de impresión, calidades y número de máquinas (`tecnologias`) siguen en `index.html`.
+
+### Activación (una sola vez)
+
+1. Pega el `Codigo.gs` actualizado en el proyecto de Apps Script y guarda.
+2. Ejecuta la función **`configurarTarifas`** y acepta los permisos que pida. Crea la hoja **"Tarifas Cotizador Tritic"** en la carpeta de cotizaciones, la llena con los valores actuales y los publica. El enlace sale en el registro de ejecución.
+3. **Implementar → Administrar implementaciones → editar (lápiz) → Versión: nueva versión.** La URL `/exec` no cambia.
+4. Sube el `index.html` actualizado a GitHub. Verifica abriendo `URL/exec?accion=tarifas` (debe responder `"ok":true` con las tarifas).
+
+### Uso diario
+
+1. Abre la hoja de tarifas y edita lo que necesites. La pestaña **Ayuda** resume las reglas.
+2. Menú **Cotizador → Publicar cambios**. Valida los datos, y si hay errores los lista y no publica nada. Si todo está bien, los clientes ven los cambios de inmediato.
+3. **Validar sin publicar** revisa sin afectar a los clientes. **Ver versión publicada** muestra lo que está activo. La pestaña **Historial** registra quién publicó y cuándo.
+
+Pestañas: `General`, `Materiales`, `Colores`, `Acabados`, `Descuentos`, `Entregas`. Para retirar un material, acabado o entrega sin borrarlo, desmarca **Activo**.
+
+### Comportamiento y respaldo
+
+- La página pide las tarifas al abrir (espera hasta 4 s). Si el servidor no responde, usa la última copia guardada en el navegador (máx. 7 días) y, si no hay, los valores del bloque `CONFIG` de `index.html`. El cotizador nunca queda inservible, pero esos valores pueden quedar desactualizados: mantén `CONFIG` razonablemente al día.
+- Cada cotización registra la versión de tarifas con que se calculó (campo `tarifas` dentro de **Detalle** en el registro; `base` significa que se usaron los valores del `CONFIG`).
+- Si agregas una tecnología nueva (además de `fdm` y `sla`), debe darse de alta primero en `CONFIG.tecnologias` y en `TECNOLOGIAS_VALIDAS` del script.

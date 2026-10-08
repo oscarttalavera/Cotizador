@@ -541,6 +541,50 @@ const CONFIG = {
     { id: "prioritaria", nombre: "Prioritaria", plazo: "48–72 h", factor: 1.35, diasMin: 2, diasMax: 3, margen: 1 }
   ]
 };
+
+/* Tarifas editables: materiales, colores, acabados, descuentos, entregas y parámetros generales
+   se administran en la hoja "Tarifas Cotizador Tritic" (Google Sheets) y se publican desde su menú.
+   Orden de uso: servidor → última copia guardada (máx. 7 días) → valores de arriba. */
+const TARIFAS_CLAVES = ["moneda", "iva", "cargoPreparacion", "pedidoMinimo", "vigenciaDias", "desperdicio", "horasProduccionDia", "materiales", "colores", "acabados", "descuentosCantidad", "entregas"];
+function tarifasValidas(t) {
+  try {
+    const n = (v, min = 0) => typeof v === "number" && isFinite(v) && v >= min;
+    if (!t || typeof t !== "object" || !t.version) return false;
+    if (!/^[A-Z]{3}$/.test(t.moneda) || !n(t.iva) || !n(t.cargoPreparacion) || !n(t.pedidoMinimo) || !n(t.vigenciaDias, 1) || !n(t.desperdicio) || !n(t.horasProduccionDia, 1)) return false;
+    if (!t.colores || !Object.keys(t.colores).length || !Object.values(t.colores).every((c) => c.nombre && /^#[0-9a-fA-F]{6}$/.test(c.hex))) return false;
+    if (!Array.isArray(t.materiales) || !t.materiales.every((m) => m.id && m.nombre && CONFIG.tecnologias[m.tec] && n(m.densidad, 0.01) && n(m.precioKg) && n(m.tarifaHora) && Array.isArray(m.colores) && m.colores.length && m.colores.every((c) => t.colores[c]))) return false;
+    if (!Object.keys(CONFIG.tecnologias).every((tc) => t.materiales.some((m) => m.tec === tc))) return false;
+    if (!Array.isArray(t.acabados) || !t.acabados.length || !t.acabados.every((a) => a.id && a.nombre && n(a.porCm2))) return false;
+    if (!Array.isArray(t.descuentosCantidad) || !t.descuentosCantidad.length || !t.descuentosCantidad.every((d) => n(d.desde, 1) && n(d.pct))) return false;
+    if (!Array.isArray(t.entregas) || !t.entregas.length || !t.entregas.every((e) => e.id && e.nombre && n(e.factor, 1) && n(e.diasMin) && n(e.diasMax) && n(e.margen))) return false;
+    return true;
+  } catch (e) { return false; }
+}
+async function cargarTarifas() {
+  const LS = "tritic.tarifas.v1";
+  let t = null;
+  if (/^https:\/\//.test(CONFIG.backend.url || "")) {
+    const ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 4000);
+    try {
+      const res = await fetch(CONFIG.backend.url + "?accion=tarifas", { signal: ctl.signal });
+      const j = await res.json();
+      if (j && j.ok && tarifasValidas(j.tarifas)) {
+        t = j.tarifas;
+        try { localStorage.setItem(LS, JSON.stringify({ t, ts: Date.now() })); } catch (e) { /* sin almacenamiento */ }
+      } else console.warn("Tarifas del servidor no válidas; se usa respaldo.", j && j.error);
+    } catch (e) { console.warn("No se pudieron cargar las tarifas; se usa respaldo.", e); }
+    finally { clearTimeout(to); }
+  }
+  if (!t) {
+    try {
+      const c = JSON.parse(localStorage.getItem(LS));
+      if (c && Date.now() - c.ts < 7 * 864e5 && tarifasValidas(c.t)) t = c.t;
+    } catch (e) { /* sin copia */ }
+  }
+  if (t) { for (const k of TARIFAS_CLAVES) CONFIG[k] = t[k]; CONFIG.tarifasVersion = t.version; }
+  else CONFIG.tarifasVersion = "base";
+}
+const TARIFAS_LISTAS = cargarTarifas();
 </script>
 <script>
 // ===== Motor geométrico (sin dependencias) =====
@@ -743,7 +787,7 @@ function caraCoplanar(pos, fi) {
 
 </script>
 <script>
-(() => {
+TARIFAS_LISTAS.then(() => {
 "use strict";
 const $ = (id) => document.getElementById(id);
 const fmt = new Intl.NumberFormat("es-MX", { style: "currency", currency: CONFIG.moneda });
@@ -958,11 +1002,12 @@ async function manejarArchivos(files) {
       const st = meshStats(tris);
       if (!(st.volume > 0)) throw new Error("El modelo no tiene volumen cerrado. Verifica que sea un sólido y no solo superficies.");
       const prev = state.parts.find((x) => x.id === state.sel);
+      const dm = CONFIG.materiales.find((m) => m.tec === "fdm") || CONFIG.materiales[0];
       const p = {
         id: ++state.seq, nombre: f.name, ext, file: f, tris,
         geo: { volume: st.volume, area: st.area, triangles: st.triangles, centro: [0, 1, 2].map((i) => (st.min[i] + st.max[i]) / 2) },
-        tec: prev ? prev.tec : "fdm", material: prev ? prev.material : "pla", color: prev ? prev.color : "negro",
-        calidad: prev ? prev.calidad : "estandar", relleno: prev ? prev.relleno : 20, acabado: prev ? prev.acabado : "estandar",
+        tec: prev ? prev.tec : dm.tec, material: prev ? prev.material : dm.id, color: prev ? prev.color : (dm.colores.includes("negro") ? "negro" : dm.colores[0]),
+        calidad: prev ? prev.calidad : "estandar", relleno: prev ? prev.relleno : 20, acabado: prev ? prev.acabado : CONFIG.acabados[0].id,
         unidad: 1, escala: 100, cant: 1
       };
       txt.textContent = `Buscando la mejor orientación para ${f.name}…`;
@@ -1158,7 +1203,7 @@ const nombreOrient = (p) => ({ auto: "sugerida", manual: "cara base elegida por 
 function detalleCotizacion() {
   const t = calcularPedido();
   return {
-    piezas: t.piezas, subtotal: Math.round(t.subtotal * 100) / 100, iva: Math.round(t.iva * 100) / 100, total: Math.round(t.total * 100) / 100,
+    tarifas: CONFIG.tarifasVersion, piezas: t.piezas, subtotal: Math.round(t.subtotal * 100) / 100, iva: Math.round(t.iva * 100) / 100, total: Math.round(t.total * 100) / 100,
     entrega: `${t.entrega.nombre} (${t.plazo.texto})`, texto: resumenTexto(),
     lineas: t.lineas.map(({ p, r }) => ({
       archivo: p.nombre, tecnologia: r.tec.corto, material: r.mat.nombre, color: CONFIG.colores[p.color].nombre,
@@ -1559,7 +1604,7 @@ const Visor = (() => {
 })();
 
 render();
-})();
+});
 
 </script>
 </body>

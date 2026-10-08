@@ -59,7 +59,14 @@ function configurar() {
   Logger.log('Siguiente folio: ' + formatoFolio(Number(props.getProperty('CONTADOR')) + 1));
 }
 
-function doGet() { return salida({ ok: true, servicio: 'Cotizador Tritic', version: 1 }); }
+function doGet(e) {
+  const accion = e && e.parameter && e.parameter.accion;
+  if (accion === 'tarifas') {
+    try { return salida({ ok: true, tarifas: tarifasPublicadas() }); }
+    catch (err) { return salida({ ok: false, error: String(err && err.message ? err.message : err) }); }
+  }
+  return salida({ ok: true, servicio: 'Cotizador Tritic', version: 2 });
+}
 
 function doPost(e) {
   let r;
@@ -253,4 +260,314 @@ function tablaHtml(lineas) {
       '<td ' + td + '>' + esc(l.tecnologia + ' ' + l.material + ', ' + l.color) + '<br><span style="color:#5A6973">' + esc(l.calidad + ' · relleno ' + l.relleno + ' · ' + l.acabado + ' · orientación ' + l.orientacion) + '</span></td>' +
       '<td ' + tdn + '>' + esc(l.cantidad) + '</td><td ' + tdn + '>' + mxn(l.unitario) + '</td><td ' + tdn + '>' + mxn(l.importe) + '</td></tr>').join('') +
     '</tbody></table>';
+}
+
+
+// =====================================================================
+//  TARIFAS EDITABLES (materiales, colores, acabados, descuentos, entregas)
+//  Se editan en la hoja "Tarifas Cotizador Tritic"; el menú Cotizador →
+//  Publicar valida y publica. La página las descarga con GET ?accion=tarifas.
+// =====================================================================
+const H_GEN = { moneda: 'Moneda', iva: 'IVA', cargoPreparacion: 'Cargo de preparación por pedido (MXN)', pedidoMinimo: 'Pedido mínimo antes de IVA (MXN)', vigenciaDias: 'Vigencia de la cotización (días)', desperdicio: 'Desperdicio de material', horasProduccionDia: 'Horas de producción por máquina al día' };
+const TABLAS = {
+  Materiales: ['Activo', 'Tecnología', 'Nombre', 'Densidad (g/cm³)', 'Precio por kg (MXN)', 'Tarifa por hora (MXN)', 'Descripción', 'Colores'],
+  Colores: ['Nombre', 'Hex'],
+  Acabados: ['Activo', 'Nombre', 'Precio por cm² (MXN)'],
+  Descuentos: ['Desde (piezas)', 'Descuento'],
+  Entregas: ['Activo', 'Nombre', 'Plazo (texto)', 'Factor de precio', 'Días mín.', 'Días máx.', 'Margen (días)']
+};
+const TECNOLOGIAS_VALIDAS = ['fdm', 'sla'];   // deben existir en CONFIG.tecnologias de index.html
+
+const TARIFAS_SEED = {
+  General: [[H_GEN.moneda, 'MXN'], [H_GEN.iva, 0.16], [H_GEN.cargoPreparacion, 100], [H_GEN.pedidoMinimo, 240], [H_GEN.vigenciaDias, 15], [H_GEN.desperdicio, 0.05], [H_GEN.horasProduccionDia, 20]],
+  Materiales: [
+    [true, 'fdm', 'PLA', 1.24, 450, 55, 'Prototipos, maquetas y piezas de exhibición. Fácil de imprimir, buen detalle.', 'Blanco, Negro, Gris, Azul, Rojo'],
+    [true, 'fdm', 'PETG', 1.27, 550, 60, 'Piezas funcionales: resistente al impacto y a químicos ligeros, hasta 70 °C.', 'Negro, Blanco, Transparente'],
+    [true, 'fdm', 'ABS', 1.04, 550, 65, 'Carcasas y piezas de ingeniería; soporta hasta 90 °C y se puede lijar y pegar.', 'Negro, Blanco, Gris'],
+    [true, 'fdm', 'ASA', 1.07, 700, 65, 'Como ABS, con resistencia a rayos UV. Ideal para uso en exterior.', 'Negro, Blanco'],
+    [true, 'fdm', 'TPU 95A', 1.21, 900, 75, 'Flexible tipo hule: juntas, topes, fundas y agarres.', 'Negro, Transparente'],
+    [true, 'fdm', 'Nylon con fibra de carbono (PA-CF)', 1.15, 1800, 90, 'Alta rigidez y estabilidad térmica para herramentales, jigs y piezas industriales.', 'Negro'],
+    [true, 'sla', 'Resina estándar', 1.15, 1400, 80, 'Máximo detalle y superficie lisa: joyería, dental, figuras y prototipos visuales.', 'Gris, Blanco, Negro'],
+    [true, 'sla', 'Resina tenaz (tipo ABS)', 1.18, 2400, 85, 'Detalle de resina con mejor resistencia al impacto para ensambles a presión.', 'Gris, Negro']
+  ],
+  Colores: [['Blanco', '#EEF1F3'], ['Negro', '#23282C'], ['Gris', '#8A969E'], ['Azul', '#1D5F8A'], ['Rojo', '#B3261E'], ['Transparente', '#CFE3EA']],
+  Acabados: [[true, 'Estándar — retiro de soportes', 0], [true, 'Lijado de superficies visibles', 0.5], [true, 'Lijado + primer para pintar', 1.1]],
+  Descuentos: [[1, 0], [5, 0.05], [10, 0.10], [25, 0.15], [50, 0.20]],
+  Entregas: [[true, 'Estándar', '5–7 días hábiles', 1, 5, 7, 2], [true, 'Prioritaria', '48–72 h', 1.35, 2, 3, 1]]
+};
+
+/** Ejecútala una vez (después de configurar()): crea la hoja de tarifas con los valores actuales y publica. */
+function configurarTarifas() {
+  const p = props();
+  if (p.getProperty('TARIFAS_HOJA_ID')) { Logger.log('Ya existe: ' + SpreadsheetApp.openById(p.getProperty('TARIFAS_HOJA_ID')).getUrl()); return; }
+  const ss = SpreadsheetApp.create('Tarifas Cotizador Tritic');
+  const idC = p.getProperty('CARPETA_ID');
+  if (idC) DriveApp.getFileById(ss.getId()).moveTo(DriveApp.getFolderById(idC));
+  p.setProperty('TARIFAS_HOJA_ID', ss.getId());
+
+  const gen = ss.getSheets()[0].setName('General');
+  gen.getRange(1, 1, 1, 2).setValues([['Parámetro', 'Valor']]);
+  gen.getRange(2, 1, TARIFAS_SEED.General.length, 2).setValues(TARIFAS_SEED.General);
+  gen.getRange('B3').setNumberFormat('0%'); gen.getRange('B7').setNumberFormat('0.0%');
+  gen.setColumnWidth(1, 340);
+
+  Object.keys(TABLAS).forEach((nombre) => {
+    const sh = ss.insertSheet(nombre), cab = TABLAS[nombre], datos = TARIFAS_SEED[nombre];
+    sh.getRange(1, 1, 1, cab.length).setValues([cab]);
+    if (cab[0] === 'Activo') sh.getRange(2, 1, 300, 1).insertCheckboxes();
+    sh.getRange(2, 1, datos.length, cab.length).setValues(datos);
+    cab.forEach((_, i) => sh.setColumnWidth(i + 1, 130));
+  });
+  const mat = ss.getSheetByName('Materiales');
+  mat.getRange(2, 2, 300, 1).setDataValidation(SpreadsheetApp.newDataValidation().requireValueInList(TECNOLOGIAS_VALIDAS, true).build());
+  mat.setColumnWidth(3, 260); mat.setColumnWidth(7, 420); mat.setColumnWidth(8, 260);
+  ss.getSheetByName('Acabados').setColumnWidth(2, 280);
+  ss.getSheetByName('Descuentos').getRange(2, 2, 300, 1).setNumberFormat('0%');
+  ss.getSheetByName('Colores').setColumnWidth(1, 200);
+  ss.getSheetByName('Entregas').setColumnWidth(2, 160); ss.getSheetByName('Entregas').setColumnWidth(3, 180);
+
+  ss.getSheets().forEach((sh) => {
+    sh.getRange(1, 1, 1, sh.getLastColumn()).setFontWeight('bold').setBackground('#00476A').setFontColor('#FFFFFF');
+    sh.setFrozenRows(1);
+  });
+
+  const ayuda = ss.insertSheet('Ayuda', 0);
+  ayuda.getRange(1, 1, 11, 1).setValues([
+    ['CÓMO EDITAR LAS TARIFAS DEL COTIZADOR'],
+    ['1. Edita cualquier pestaña (precios, materiales, colores, acabados, descuentos, entregas). Los cambios NO se ven en la página todavía.'],
+    ['2. Menú Cotizador → Publicar cambios. Se validan los datos; si hay errores, te dice qué corregir y no publica nada.'],
+    ['3. Para quitar un material, acabado o entrega sin borrarlo, desmarca "Activo".'],
+    ['4. Materiales → columna Colores: nombres separados por coma, tal como están en la pestaña Colores (p. ej. "Negro, Blanco").'],
+    ['5. Colores → Hex: formato #RRGGBB (p. ej. #1D5F8A). El recuadro se pinta del color al publicar.'],
+    ['6. Porcentajes: escríbelos con el signo % (p. ej. 5%). Descuentos: la primera fila debe ser "Desde 1 pieza".'],
+    ['7. Tecnología: fdm (filamento) o sla (resina). Cada tecnología debe tener al menos un material activo.'],
+    ['8. No cambies los títulos de la fila 1 ni los nombres de las pestañas.'],
+    ['9. Cada cotización guarda la versión de tarifas con que se calculó (ver Detalle en el registro de cotizaciones).'],
+    ['Si algo sale mal: Cotizador → Ver versión publicada. La pestaña Historial lista quién publicó y cuándo.']
+  ]);
+  ayuda.setColumnWidth(1, 900); ayuda.getRange('A1').setFontWeight('bold');
+
+  if (!ScriptApp.getProjectTriggers().some((t) => t.getHandlerFunction() === 'menuTarifas'))
+    ScriptApp.newTrigger('menuTarifas').forSpreadsheet(ss).onOpen().create();
+
+  const r = publicarTarifasSilencioso();
+  if (r.errores.length) throw new Error('Las tarifas iniciales no validaron:\n' + r.errores.join('\n'));
+  Logger.log('Hoja de tarifas: ' + ss.getUrl());
+  Logger.log('Versión publicada: ' + r.tarifas.version);
+}
+
+function menuTarifas() {
+  SpreadsheetApp.getUi().createMenu('Cotizador')
+    .addItem('Publicar cambios', 'publicarTarifas')
+    .addItem('Validar sin publicar', 'validarTarifas')
+    .addItem('Ver versión publicada', 'verPublicada')
+    .addToUi();
+}
+
+function mostrarErrores(errores) {
+  const ui = SpreadsheetApp.getUi();
+  ui.alert('Hay ' + errores.length + ' problema(s). Nada se publicó', errores.slice(0, 25).join('\n') + (errores.length > 25 ? '\n…' : ''), ui.ButtonSet.OK);
+}
+
+function validarTarifas() {
+  const r = construirTarifasDeHoja();
+  if (r.errores.length) return mostrarErrores(r.errores);
+  SpreadsheetApp.getUi().alert('Todo en orden', 'Los datos son válidos. Usa "Publicar cambios" para que aparezcan en el cotizador.', SpreadsheetApp.getUi().ButtonSet.OK);
+}
+
+function publicarTarifas() {
+  const ui = SpreadsheetApp.getUi();
+  const r = construirTarifasDeHoja();
+  if (r.errores.length) return mostrarErrores(r.errores);
+  const t = r.tarifas;
+  const resumen = t.materiales.length + ' materiales, ' + Object.keys(t.colores).length + ' colores, ' + t.acabados.length + ' acabados, ' + t.entregas.length + ' entregas.';
+  if (ui.alert('Publicar cambios', resumen + '\nLos clientes verán estos precios de inmediato. ¿Publicar?', ui.ButtonSet.YES_NO) !== ui.Button.YES) return;
+  guardarPublicacion(t);
+  ui.alert('Publicado', 'Versión ' + t.version + '. Recarga el cotizador para verla.', ui.ButtonSet.OK);
+}
+
+function publicarTarifasSilencioso() {
+  const r = construirTarifasDeHoja();
+  if (!r.errores.length) guardarPublicacion(r.tarifas);
+  return r;
+}
+
+function verPublicada() {
+  const t = tarifasPublicadas();
+  const ui = SpreadsheetApp.getUi();
+  ui.alert('Versión publicada: ' + t.version, 'Publicada: ' + t.publicadoEn + '\n' + t.materiales.map((m) => m.nombre + ' — $' + m.precioKg + '/kg, $' + m.tarifaHora + '/h').join('\n'), ui.ButtonSet.OK);
+}
+
+function ssTarifas() {
+  const id = props().getProperty('TARIFAS_HOJA_ID');
+  if (!id) throw new Error('Falta ejecutar configurarTarifas().');
+  return SpreadsheetApp.openById(id);
+}
+
+function leerTabla(ss, nombre) {
+  const sh = ss.getSheetByName(nombre);
+  if (!sh) return { error: 'Falta la pestaña "' + nombre + '".', filas: [] };
+  const v = sh.getDataRange().getValues();
+  const cab = v[0].map((c) => String(c).trim());
+  const filas = [];
+  for (let i = 1; i < v.length; i++) {
+    if (v[i].every((c) => c === '' || c === false)) continue;
+    const o = { _fila: i + 1 };
+    cab.forEach((c, j) => (o[c] = v[i][j]));
+    filas.push(o);
+  }
+  return { cab, filas };
+}
+
+function construirTarifasDeHoja() {
+  const ss = ssTarifas();
+  const datos = {}, errores = [];
+  const g = ss.getSheetByName('General');
+  datos.General = g ? g.getDataRange().getValues().slice(1) : [];
+  if (!g) errores.push('Falta la pestaña "General".');
+  Object.keys(TABLAS).forEach((n) => {
+    const t = leerTabla(ss, n);
+    if (t.error) { errores.push(t.error); datos[n] = []; return; }
+    TABLAS[n].forEach((c) => { if (t.cab.indexOf(c) < 0) errores.push('En "' + n + '" falta la columna "' + c + '".'); });
+    datos[n] = t.filas;
+  });
+  if (errores.length) return { errores, tarifas: null };
+  const r = armarTarifas(datos);
+  if (!r.errores.length) pintarColores(ss, datos.Colores);
+  return r;
+}
+
+function pintarColores(ss, colores) {
+  const sh = ss.getSheetByName('Colores');
+  colores.forEach((c) => sh.getRange(c._fila, 2).setBackground(String(c.Hex).trim()));
+}
+
+/** Función pura: valida y convierte los datos de las pestañas al formato CONFIG de la página. */
+function armarTarifas(d) {
+  const errores = [];
+  const err = (pest, fila, msg) => { errores.push((fila ? pest + ', fila ' + fila : pest) + ': ' + msg); };
+  const slug = (s) => String(s).normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+  const num = (v) => (typeof v === 'number' ? v : (String(v).trim() === '' ? NaN : Number(String(v).replace(',', '.').trim())));
+  const pct = (v) => {
+    if (typeof v === 'number') return v > 1 ? v / 100 : v;
+    const s = String(v).trim(), n = Number(s.replace('%', '').replace(',', '.'));
+    return s.indexOf('%') >= 0 ? n / 100 : (n > 1 ? n / 100 : n);
+  };
+  const esNum = (n, min, max) => typeof n === 'number' && isFinite(n) && n >= min && (max == null || n <= max);
+
+  const t = {};
+  const gmap = {};
+  d.General.forEach((f) => { gmap[String(f[0]).trim()] = f[1]; });
+  Object.keys(H_GEN).forEach((k) => { if (gmap[H_GEN[k]] === undefined || gmap[H_GEN[k]] === '') err('General', 0, 'falta "' + H_GEN[k] + '".'); });
+  t.moneda = String(gmap[H_GEN.moneda] || '').trim().toUpperCase();
+  if (!/^[A-Z]{3}$/.test(t.moneda)) err('General', 0, 'Moneda debe ser un código de 3 letras (p. ej. MXN).');
+  t.iva = pct(gmap[H_GEN.iva] === undefined ? '' : gmap[H_GEN.iva]); if (!esNum(t.iva, 0, 0.5)) err('General', 0, 'IVA debe estar entre 0% y 50%.');
+  t.cargoPreparacion = num(gmap[H_GEN.cargoPreparacion]); if (!esNum(t.cargoPreparacion, 0)) err('General', 0, 'Cargo de preparación inválido.');
+  t.pedidoMinimo = num(gmap[H_GEN.pedidoMinimo]); if (!esNum(t.pedidoMinimo, 0)) err('General', 0, 'Pedido mínimo inválido.');
+  t.vigenciaDias = num(gmap[H_GEN.vigenciaDias]); if (!esNum(t.vigenciaDias, 1, 365)) err('General', 0, 'Vigencia debe estar entre 1 y 365 días.');
+  t.desperdicio = pct(gmap[H_GEN.desperdicio] === undefined ? '' : gmap[H_GEN.desperdicio]); if (!esNum(t.desperdicio, 0, 1)) err('General', 0, 'Desperdicio debe estar entre 0% y 100%.');
+  t.horasProduccionDia = num(gmap[H_GEN.horasProduccionDia]); if (!esNum(t.horasProduccionDia, 1, 24)) err('General', 0, 'Horas de producción debe estar entre 1 y 24.');
+
+  t.colores = {};
+  d.Colores.forEach((f) => {
+    const nombre = String(f.Nombre).trim(), hex = String(f.Hex).trim();
+    if (!nombre) return err('Colores', f._fila, 'falta el nombre.');
+    if (!/^#[0-9a-fA-F]{6}$/.test(hex)) return err('Colores', f._fila, '"' + nombre + '" tiene un Hex inválido (usa #RRGGBB).');
+    const id = slug(nombre);
+    if (t.colores[id]) return err('Colores', f._fila, 'color repetido: "' + nombre + '".');
+    t.colores[id] = { nombre, hex: hex.toUpperCase() };
+  });
+  if (!Object.keys(t.colores).length) err('Colores', 0, 'debe haber al menos un color.');
+
+  t.materiales = [];
+  const ids = {};
+  d.Materiales.forEach((f) => {
+    if (f.Activo !== true) return;
+    const nombre = String(f.Nombre).trim();
+    if (!nombre) return err('Materiales', f._fila, 'falta el nombre.');
+    const tec = String(f['Tecnología']).trim().toLowerCase();
+    if (TECNOLOGIAS_VALIDAS.indexOf(tec) < 0) err('Materiales', f._fila, '"' + nombre + '": tecnología debe ser ' + TECNOLOGIAS_VALIDAS.join(' o ') + '.');
+    const dens = num(f['Densidad (g/cm³)']), pkg = num(f['Precio por kg (MXN)']), hr = num(f['Tarifa por hora (MXN)']);
+    if (!esNum(dens, 0.3, 5)) err('Materiales', f._fila, '"' + nombre + '": densidad debe estar entre 0.3 y 5 g/cm³.');
+    if (!esNum(pkg, 0.01)) err('Materiales', f._fila, '"' + nombre + '": precio por kg inválido.');
+    if (!esNum(hr, 0)) err('Materiales', f._fila, '"' + nombre + '": tarifa por hora inválida.');
+    const colIds = [];
+    String(f['Colores']).split(',').map((c) => c.trim()).filter(String).forEach((c) => {
+      const id = slug(c);
+      if (!t.colores[id]) err('Materiales', f._fila, '"' + nombre + '": el color "' + c + '" no existe en Colores.');
+      else if (colIds.indexOf(id) < 0) colIds.push(id);
+    });
+    if (!colIds.length) err('Materiales', f._fila, '"' + nombre + '": necesita al menos un color.');
+    const id = slug(nombre);
+    if (ids[id]) err('Materiales', f._fila, 'material repetido: "' + nombre + '".');
+    ids[id] = true;
+    t.materiales.push({ id, tec, nombre, densidad: dens, precioKg: pkg, tarifaHora: hr, desc: String(f['Descripción']).trim(), colores: colIds });
+  });
+  TECNOLOGIAS_VALIDAS.forEach((tc) => { if (!t.materiales.some((m) => m.tec === tc)) err('Materiales', 0, 'la tecnología "' + tc + '" necesita al menos un material activo.'); });
+
+  t.acabados = [];
+  d.Acabados.forEach((f) => {
+    if (f.Activo !== true) return;
+    const nombre = String(f.Nombre).trim(), precio = num(f['Precio por cm² (MXN)']);
+    if (!nombre) return err('Acabados', f._fila, 'falta el nombre.');
+    if (!esNum(precio, 0)) return err('Acabados', f._fila, '"' + nombre + '": precio inválido.');
+    t.acabados.push({ id: slug(nombre), nombre, porCm2: precio });
+  });
+  if (!t.acabados.length) err('Acabados', 0, 'debe haber al menos un acabado activo.');
+  if (new Set(t.acabados.map((a) => a.id)).size !== t.acabados.length) err('Acabados', 0, 'hay nombres repetidos.');
+
+  t.descuentosCantidad = [];
+  d.Descuentos.forEach((f) => {
+    const desde = num(f['Desde (piezas)']), p = pct(f['Descuento']);
+    if (!esNum(desde, 1) || Math.floor(desde) !== desde) return err('Descuentos', f._fila, '"Desde" debe ser un entero ≥ 1.');
+    if (!esNum(p, 0, 0.9)) return err('Descuentos', f._fila, 'el descuento debe estar entre 0% y 90%.');
+    t.descuentosCantidad.push({ desde, pct: p });
+  });
+  t.descuentosCantidad.sort((a, b) => a.desde - b.desde);
+  if (!t.descuentosCantidad.length || t.descuentosCantidad[0].desde !== 1) err('Descuentos', 0, 'la primera fila debe empezar en 1 pieza (con 0% si no hay descuento).');
+  if (new Set(t.descuentosCantidad.map((x) => x.desde)).size !== t.descuentosCantidad.length) err('Descuentos', 0, 'hay cantidades repetidas.');
+
+  t.entregas = [];
+  d.Entregas.forEach((f) => {
+    if (f.Activo !== true) return;
+    const nombre = String(f.Nombre).trim(), factor = num(f['Factor de precio']), dmin = num(f['Días mín.']), dmax = num(f['Días máx.']), margen = num(f['Margen (días)']);
+    if (!nombre) return err('Entregas', f._fila, 'falta el nombre.');
+    if (!esNum(factor, 1, 5)) err('Entregas', f._fila, '"' + nombre + '": el factor debe estar entre 1 y 5.');
+    if (!esNum(dmin, 0) || !esNum(dmax, dmin)) err('Entregas', f._fila, '"' + nombre + '": días mín./máx. inválidos.');
+    if (!esNum(margen, 0)) err('Entregas', f._fila, '"' + nombre + '": margen inválido.');
+    t.entregas.push({ id: slug(nombre), nombre, plazo: String(f['Plazo (texto)']).trim(), factor, diasMin: dmin, diasMax: dmax, margen });
+  });
+  if (!t.entregas.length) err('Entregas', 0, 'debe haber al menos una entrega activa.');
+  if (new Set(t.entregas.map((e) => e.id)).size !== t.entregas.length) err('Entregas', 0, 'hay nombres repetidos.');
+
+  return { errores, tarifas: errores.length ? null : t };
+}
+
+function guardarPublicacion(t) {
+  const ahora = new Date(), tz = Session.getScriptTimeZone();
+  t.version = Utilities.formatDate(ahora, tz, 'yyyyMMdd-HHmmss');
+  t.publicadoEn = Utilities.formatDate(ahora, tz, 'yyyy-MM-dd HH:mm');
+  const json = JSON.stringify(t);
+  if (json.length > 45000) throw new Error('Las tarifas son demasiado grandes (' + json.length + ' caracteres).');
+  const ss = ssTarifas();
+  let sh = ss.getSheetByName('_Publicado');
+  if (!sh) { sh = ss.insertSheet('_Publicado'); sh.hideSheet(); sh.getRange('A1:C1').setValues([['JSON publicado', 'Versión', 'Fecha']]); }
+  sh.getRange('A2:C2').setValues([[json, t.version, t.publicadoEn]]);
+  const hist = ss.getSheetByName('Historial') || ss.insertSheet('Historial');
+  if (hist.getLastRow() === 0) hist.getRange(1, 1, 1, 3).setValues([['Versión', 'Fecha', 'Usuario']]).setFontWeight('bold');
+  hist.appendRow([t.version, t.publicadoEn, Session.getEffectiveUser().getEmail()]);
+  const cache = CacheService.getScriptCache();
+  cache.remove('tarifas');
+  cache.put('tarifas', json, 21600);
+}
+
+function tarifasPublicadas() {
+  const cache = CacheService.getScriptCache();
+  const c = cache.get('tarifas');
+  if (c) return JSON.parse(c);
+  const sh = ssTarifas().getSheetByName('_Publicado');
+  const json = sh ? sh.getRange('A2').getValue() : '';
+  if (!json) throw new Error('Aún no hay tarifas publicadas.');
+  cache.put('tarifas', json, 21600);
+  return JSON.parse(json);
 }
