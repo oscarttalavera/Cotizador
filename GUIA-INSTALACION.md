@@ -16,7 +16,7 @@ Tiempo estimado: 30–40 minutos.
 Usa la cuenta de Google desde la que quieres que salgan los correos y donde quieres guardar los modelos (de preferencia una cuenta de Google Workspace de Tritic).
 
 1. Entra a <https://script.google.com> y crea un **Proyecto nuevo**. Nómbralo "Cotizador 3D Tritic".
-2. Borra el contenido de `Código.gs` y pega todo el contenido de `apps-script/Codigo.gs`.
+2. Borra el contenido de `Código.gs` y pega todo el contenido de `apps-script/Codigo.gs`. Luego agrega un segundo archivo de secuencia de comandos (**+ → Secuencia de comandos**), nómbralo `Motor` y pega todo el contenido de `motor.js`.
 3. En el bloque `CFG`, al inicio, cambia como mínimo:
    - `EMAIL_EQUIPO`: el correo donde deben llegar las solicitudes (puedes poner varios separados por coma).
    - `FOLIO_INICIAL`: el primer número que se asignará. Con `1`, el primer folio será `CTI-0001`.
@@ -29,7 +29,7 @@ Usa la cuenta de Google desde la que quieres que salgan los correos y donde quie
    - Ejecutar como: **Yo**.
    - Quién tiene acceso: **Cualquier usuario**. Es necesario para que los clientes puedan enviar sin iniciar sesión; el servidor solo acepta las acciones del cotizador.
    - Pulsa **Implementar** y copia la **URL de la aplicación web** (termina en `/exec`).
-6. Prueba: abre esa URL en el navegador. Debe mostrar `{"ok":true,"servicio":"Cotizador Tritic","version":1}`.
+6. Prueba: abre esa URL en el navegador. Debe mostrar `{"ok":true,"servicio":"Cotizador Tritic","version":3}`.
 
 **Si más adelante cambias el código:** ve a *Implementar → Administrar implementaciones → editar (lápiz) → Versión: nueva versión*. Así la URL no cambia.
 
@@ -48,9 +48,10 @@ Usa la cuenta de Google desde la que quieres que salgan los correos y donde quie
 1. Abre `index.html` con un editor de texto y busca el bloque `CONFIG`. Llena:
    - `backend.url`: la URL `/exec` del paso 1.5.
    - `contacto.whatsapp`: el WhatsApp de Tritic, con lada país y sin `+` (p. ej. `526141234567`). Activa el botón "Avisar por WhatsApp" después de enviar.
-   - Las tarifas (`materiales`, `acabados`, `descuentosCantidad`, `cargoPreparacion`, `pedidoMinimo`) y el volumen de impresión de tus máquinas (`tecnologias`).
+   - Las tarifas (`materiales`, `acabados`, `descuentosCantidad`, `cargoPreparacion`, `pedidoMinimo`) de respaldo. Los volúmenes de impresión, calidades y número de máquinas se editan en `TECNOLOGIAS`, en `Codigo.gs`.
 2. Crea un repositorio nuevo (p. ej. `cotizador`) y sube estos archivos a la raíz:
    - `index.html`
+   - `motor.js` (cálculo del precio; el mismo contenido va en el servidor)
    - `occt-import-js.js`
    - `occt-import-js.wasm`
    - `LICENSE-occt.txt` y `LICENSE-occt-import-js.txt` (licencias del lector STEP; deben acompañarlo)
@@ -122,7 +123,7 @@ Meta cobra por conversación iniciada por la empresa (en México, unos centavos 
 
 ## 7. Tarifas editables (materiales, colores, precios)
 
-Materiales, colores, acabados, descuentos, entregas, IVA, cargo de preparación y pedido mínimo se editan en una hoja de Google, sin tocar el código. Los volúmenes de impresión, calidades y número de máquinas (`tecnologias`) siguen en `index.html`.
+Materiales, colores, acabados, descuentos, entregas, IVA, cargo de preparación y pedido mínimo se editan en una hoja de Google, sin tocar el código. Los volúmenes de impresión, calidades y número de máquinas (`tecnologias`) se editan en el bloque `TECNOLOGIAS` de `Codigo.gs`; la página los recibe del servidor. Los de `index.html` son solo respaldo.
 
 ### Activación (una sola vez)
 
@@ -143,4 +144,66 @@ Pestañas: `General`, `Materiales`, `Colores`, `Acabados`, `Descuentos`, `Entreg
 
 - La página pide las tarifas al abrir (espera hasta 4 s). Si el servidor no responde, usa la última copia guardada en el navegador (máx. 7 días) y, si no hay, los valores del bloque `CONFIG` de `index.html`. El cotizador nunca queda inservible, pero esos valores pueden quedar desactualizados: mantén `CONFIG` razonablemente al día.
 - Cada cotización registra la versión de tarifas con que se calculó (campo `tarifas` dentro de **Detalle** en el registro; `base` significa que se usaron los valores del `CONFIG`).
-- Si agregas una tecnología nueva (además de `fdm` y `sla`), debe darse de alta primero en `CONFIG.tecnologias` y en `TECNOLOGIAS_VALIDAS` del script.
+- Si agregas una tecnología nueva (además de `fdm` y `sla`), debe darse de alta en `TECNOLOGIAS` del script, en `CONFIG.tecnologias` de la página y en las fórmulas de `motor.js`.
+
+---
+
+## 8. Precio firme automático
+
+Los pedidos rutinarios reciben un **precio firme**: el cliente lo acepta al enviar y nadie tiene que confirmarlo. Los demás siguen como **precio estimado**, con los motivos a la vista del cliente y del equipo.
+
+### Cuándo es firme
+
+Deben cumplirse las cuatro condiciones; el servidor decide, no la página:
+
+1. El servidor recalcula el total y coincide con el que vio el cliente.
+2. El pedido está dentro de los límites de la pestaña **Precio firme**.
+3. El cliente aceptó el precio y no marcó requisitos especiales (tolerancias, cargas, etc.).
+4. Llegaron todos los archivos, y los STL miden lo que se cotizó. Los STEP no se pueden medir en el servidor: el correo pide comparar el peso al laminar.
+
+El precio firme no incluye la fecha: el plazo corre a partir de la confirmación del pedido.
+
+### Activación (una sola vez, en este orden)
+
+1. En Apps Script, reemplaza `Codigo.gs` y crea el archivo `Motor` con el contenido de `motor.js`. Antes, anota los cambios que hayas hecho en `CFG` para conservarlos.
+2. Ejecuta **`configurarPrecioFirme`**. Agrega la pestaña a la hoja de tarifas, pero todavía no publica nada.
+3. **Implementar → Administrar implementaciones → editar → Nueva versión.**
+4. Sube `index.html` y `motor.js` a GitHub. Hasta aquí todo se comporta igual que antes.
+5. Compara 10 a 20 pedidos ya producidos: horas y gramos reales contra los del cotizador. Si el cotizador se queda corto, ajusta tarifas o límites.
+6. Revisa la pestaña **Precio firme** y usa **Cotizador → Publicar cambios**. En ese momento empieza a operar.
+
+### Límites iniciales
+
+Son un punto de partida conservador, no están calculados con tus costos. Ajústalos.
+
+| Parámetro | Inicial | Qué protege |
+| --- | --- | --- |
+| Total máximo con IVA | $5,000 | Cuánto puedes perder en un pedido mal estimado |
+| Horas de una impresión / del pedido | 24 / 80 | Fallas largas y saturación de máquinas |
+| Piezas del pedido | 50 | Descuentos altos sobre un error que se repite |
+| Soportes | 35 % del peso | Trabajo manual que la tarifa no cobra aparte |
+| Espesor promedio (filamento / resina) | 1.2 / 0.8 mm | Piezas frágiles |
+| Altura respecto a la base | 8 veces | Piezas que se caen al imprimir |
+| Materiales siempre en revisión | PA-CF | Material caro y difícil |
+| Acabados siempre en revisión | Los dos lijados | Mano de obra variable |
+
+Además, siempre van a revisión los modelos que no son sólidos cerrados, los que no caben y los que tienen medidas sospechosas.
+
+Para apagarlo, escribe **No** en *Activo* y publica. Los precios firmes ya emitidos se deben respetar.
+
+### Seguimiento del margen
+
+El registro agrega estas columnas: **Precio**, **Motivos de revisión**, **Horas est.**, **Gramos est.**, **Horas reales** y **Gramos reales**. Las dos últimas las llena el equipo al terminar cada pedido.
+
+- Si lo real supera a lo estimado de forma constante, sube la tarifa por hora o el desperdicio.
+- Si un motivo de revisión aparece mucho y casi nunca cambia el precio, afloja ese límite.
+
+### Cambios de tarifas
+
+Un precio visto en una página abierta se respeta 24 horas después de publicar tarifas nuevas. En un PDF con precio firme se respeta hasta su vigencia si el cliente envía desde la misma página. Si regresa otro día con el PDF, el cotizador le dará el precio nuevo: busca su folio en el registro y respeta el anterior.
+
+### Al modificar el cálculo
+
+`motor.js` y el archivo `Motor` de Apps Script deben ser idénticos. Si difieren en el precio, los pedidos pasan a revisión con el motivo "No pudimos validar el precio". Al cambiar `motor.js`, sube también el número en `motor.js?v=1` dentro de `index.html`, para que los navegadores no usen la copia anterior.
+
+Pruebas (requieren Node.js): `node --test pruebas/precio-firme.test.js`

@@ -8,6 +8,9 @@
  *  - Registra cada cotización en una hoja de cálculo
  *  - Avisa al equipo por correo (con los modelos adjuntos si son ligeros) y confirma al cliente
  *
+ *  - Recalcula cada cotización, compara los archivos STL con lo cotizado y decide si el precio es firme
+ *
+ * Requiere un segundo archivo en el proyecto, "Motor", con el contenido de motor.js.
  * Instalación: ver GUIA-INSTALACION.md
  */
 
@@ -27,9 +30,41 @@ const CFG = {
   // Requiere cuenta de WhatsApp Business verificada y una plantilla aprobada con 3 variables: {{1}} folio, {{2}} cliente, {{3}} total.
   WHATSAPP_API: { activo: false, token: '', phoneNumberId: '', destino: '', plantilla: 'nueva_solicitud', idioma: 'es_MX' }
 };
+
+// Máquinas y calidades. La página las recibe junto con las tarifas, así que este es el único lugar donde se editan
+// (las de index.html son solo respaldo por si el servidor no responde).
+const TECNOLOGIAS = {
+  fdm: {
+    nombre: 'Filamento', corto: 'FDM',
+    volumen: [300, 300, 300],           // área útil de impresión (mm)
+    impresoras: 4,                      // máquinas disponibles
+    paredes: 1.2,                       // espesor de perímetros (mm)
+    anguloSoporte: 45,
+    calidades: [
+      { id: 'borrador', nombre: 'Borrador', capa: 0.28, flujo: 13 },   // flujo efectivo mm³/s
+      { id: 'estandar', nombre: 'Estándar', capa: 0.20, flujo: 9 },
+      { id: 'fino', nombre: 'Fino', capa: 0.12, flujo: 5 }
+    ],
+    segundosPorCapa: 3, calentamiento: 300
+  },
+  sla: {
+    nombre: 'Resina', corto: 'SLA',
+    volumen: [145, 145, 175],
+    impresoras: 1,
+    anguloSoporte: 30,
+    calidades: [
+      { id: 'borrador', nombre: 'Borrador', capa: 0.10 },
+      { id: 'estandar', nombre: 'Estándar', capa: 0.05 },
+      { id: 'fino', nombre: 'Fino', capa: 0.025 }
+    ],
+    segundosPorCapa: 9, preparacion: 600, ocupacionPlaca: 0.6
+  }
+};
 // =============================================================
 
-const COLS = ['Folio', 'Fecha', 'Estado', 'Nombre', 'Empresa', 'Correo', 'Teléfono', 'Piezas', 'Subtotal', 'Total', 'Entrega', 'Carpeta', 'Notas', 'Detalle', 'Token'];
+const COLS = ['Folio', 'Fecha', 'Estado', 'Nombre', 'Empresa', 'Correo', 'Teléfono', 'Piezas', 'Subtotal', 'Total', 'Entrega', 'Carpeta', 'Notas', 'Detalle', 'Token',
+  'Precio', 'Motivos de revisión', 'Horas est.', 'Gramos est.', 'Horas reales', 'Gramos reales'];
+const COLS_V2 = 15;   // columnas originales; las siguientes se insertan solas en hojas ya existentes
 const C = Object.fromEntries(COLS.map((c, i) => [c, i + 1]));
 
 /** Ejecútala una vez desde el editor: crea la carpeta y la hoja de registro. */
@@ -62,10 +97,10 @@ function configurar() {
 function doGet(e) {
   const accion = e && e.parameter && e.parameter.accion;
   if (accion === 'tarifas') {
-    try { return salida({ ok: true, tarifas: tarifasPublicadas() }); }
+    try { return salida({ ok: true, tarifas: conTecnologias(tarifasPublicadas()) }); }
     catch (err) { return salida({ ok: false, error: String(err && err.message ? err.message : err) }); }
   }
-  return salida({ ok: true, servicio: 'Cotizador Tritic', version: 2 });
+  return salida({ ok: true, servicio: 'Cotizador Tritic', version: 3 });
 }
 
 function doPost(e) {
@@ -86,8 +121,9 @@ function doPost(e) {
 }
 
 // ---------- Acciones ----------
-function registrar(cot, estado) {
+function registrar(cot, estado, dictamen) {
   validarCotizacion(cot);
+  if (!dictamen) dictamen = dictaminar(cot, null, null);
   const folio = siguienteFolio();
   const token = Utilities.getUuid();
   const fila = new Array(COLS.length).fill('');
@@ -97,7 +133,7 @@ function registrar(cot, estado) {
   llenarCotizacion(fila, cot);
   fila[C.Token - 1] = token;
   hoja().appendRow(fila);
-  return { ok: true, folio, token };
+  return { ok: true, folio, token, dictamen: publico(dictamen) };
 }
 
 function crear(d) {
@@ -110,7 +146,8 @@ function crear(d) {
     fila = buscar(folio);
     if (!fila || valor(fila, 'Token') !== token || valor(fila, 'Estado') !== 'PDF descargado') fila = null;
   }
-  if (!fila) { const r = registrar(d.cotizacion, 'Recibiendo archivos'); folio = r.folio; token = r.token; fila = buscar(folio); }
+  const dictamen = dictaminar(d.cotizacion, cli, fila ? leerDetalle(fila) : null);
+  if (!fila) { const r = registrar(d.cotizacion, 'Recibiendo archivos', dictamen); folio = r.folio; token = r.token; fila = buscar(folio); }
   const sh = hoja();
   const carpeta = raiz().createFolder(folio + ' · ' + limpio(cli.nombre).slice(0, 60));
   const f = new Array(COLS.length);
@@ -121,8 +158,8 @@ function crear(d) {
   f[C.Carpeta - 1] = carpeta.getUrl();
   llenarCotizacion(f, d.cotizacion);
   sh.getRange(fila, 1, 1, COLS.length).setValues([f]);
-  carpeta.createFile(folio + ' - resumen.txt', String(d.cotizacion.texto || ''), MimeType.PLAIN_TEXT);
-  return { ok: true, folio, token };
+  carpeta.createFile(folio + ' - resumen.txt', textoResumen(folio, f, d.cotizacion), MimeType.PLAIN_TEXT);
+  return { ok: true, folio, token, dictamen: publico(dictamen) };
 }
 
 function archivo(d) {
@@ -134,6 +171,7 @@ function archivo(d) {
   if (bytes.length > CFG.MAX_ARCHIVO_MB * 1048576) throw new Error('El archivo supera ' + CFG.MAX_ARCHIVO_MB + ' MB.');
   const carpeta = carpetaDe(fila);
   const f = carpeta.createFile(Utilities.newBlob(bytes, 'application/octet-stream', nombre));
+  anotarVerificacion(fila, d.indice, bytes, nombre);
   return { ok: true, url: f.getUrl() };
 }
 
@@ -144,6 +182,8 @@ function finalizar(d) {
   const get = (k) => f[C[k] - 1];
   const folio = get('Folio');
   const cot = JSON.parse(get('Detalle') || '{}');
+  const dic = dictamenFinal(cot);
+  cot.dictamen = dic;
   const carpeta = carpetaDe(fila);
   const modelos = [];
   const it = carpeta.getFiles();
@@ -157,6 +197,7 @@ function finalizar(d) {
   const htmlEquipo =
     '<div style="font-family:Arial,sans-serif;color:#0E1B24;font-size:14px;line-height:1.5">' +
     '<h2 style="color:#00476A;margin:0 0 8px">Nueva solicitud ' + folio + '</h2>' +
+    avisoEquipo(dic, cot) +
     '<p><b>' + esc(get('Nombre')) + '</b>' + (get('Empresa') ? ' · ' + esc(get('Empresa')) : '') + '<br>' +
     esc(get('Correo')) + (get('Teléfono') ? ' · ' + esc(get('Teléfono')) : '') + '</p>' +
     tabla +
@@ -167,25 +208,175 @@ function finalizar(d) {
     (omitidos.length ? '<p style="color:#A15300"><b>No se subieron por tamaño:</b> ' + esc(omitidos.join(', ')) + '. Hay que pedírselos al cliente.</p>' : '') +
     '</div>';
   MailApp.sendEmail({
-    to: CFG.EMAIL_EQUIPO, subject: 'Solicitud ' + folio + ' · ' + get('Nombre') + ' · ' + mxn(cot.total),
-    htmlBody: htmlEquipo, body: String(cot.texto || ''), replyTo: get('Correo'), name: CFG.NOMBRE_REMITENTE, attachments: adjuntos
+    to: CFG.EMAIL_EQUIPO, subject: (dic.firme ? '[Precio firme] ' : '[Revisar] ') + 'Solicitud ' + folio + ' · ' + get('Nombre') + ' · ' + mxn(cot.total),
+    htmlBody: htmlEquipo, body: textoResumen(folio, f, cot), replyTo: get('Correo'), name: CFG.NOMBRE_REMITENTE, attachments: adjuntos
   });
 
   if (CFG.CONFIRMAR_AL_CLIENTE) {
     const wa = CFG.WHATSAPP_EQUIPO ? '<p>¿Dudas? Escríbenos por <a href="https://wa.me/' + CFG.WHATSAPP_EQUIPO + '?text=' + encodeURIComponent('Hola, tengo una duda sobre la solicitud ' + folio) + '">WhatsApp</a> o responde a este correo.</p>' : '<p>¿Dudas? Responde a este correo.</p>';
-    MailApp.sendEmail({
-      to: get('Correo'), subject: 'Recibimos tu solicitud ' + folio, name: CFG.NOMBRE_REMITENTE, replyTo: CFG.EMAIL_EQUIPO.split(',')[0].trim(),
-      htmlBody: '<div style="font-family:Arial,sans-serif;color:#0E1B24;font-size:14px;line-height:1.5">' +
-        '<h2 style="color:#00476A;margin:0 0 8px">Recibimos tu solicitud ' + folio + '</h2>' +
-        '<p>Hola ' + esc(String(get('Nombre')).split(' ')[0]) + ', gracias por cotizar con Tritic. Revisaremos tus modelos y te confirmaremos precio y fecha de entrega.</p>' +
+    const saludo = '<p>Hola ' + esc(String(get('Nombre')).split(' ')[0]) + ', gracias por cotizar con Tritic. ';
+    const cuerpo = dic.firme
+      ? saludo + 'Tu precio quedó confirmado: es definitivo hasta el ' + esc(dic.vigencia) + ' para los archivos y parámetros de esta cotización. Te contactaremos para coordinar el pago e iniciar la producción.</p>' +
+        tabla + '<p>Total con IVA: <b>' + mxn(cot.total) + '</b> · Entrega ' + esc(cot.entrega || '') + ' a partir de la confirmación del pedido</p>' +
+        '<p style="color:#5A6973;font-size:12px">Si cambias el archivo, la cantidad o los parámetros, se genera una cotización nueva.</p>'
+      : saludo + 'Revisaremos tus modelos y te confirmaremos precio y fecha de entrega.</p>' + listaHtml('Qué vamos a revisar', dic.motivos) +
         tabla + '<p>Total estimado con IVA: <b>' + mxn(cot.total) + '</b> · Entrega ' + esc(cot.entrega || '') + '</p>' +
-        '<p style="color:#5A6973;font-size:12px">Cotización generada automáticamente; el precio final se confirma tras la revisión técnica del archivo.</p>' + wa + '</div>'
+        '<p style="color:#5A6973;font-size:12px">Cotización generada automáticamente; el precio final se confirma tras la revisión técnica del archivo.</p>';
+    MailApp.sendEmail({
+      to: get('Correo'), subject: (dic.firme ? 'Precio confirmado · solicitud ' : 'Recibimos tu solicitud ') + folio, name: CFG.NOMBRE_REMITENTE, replyTo: CFG.EMAIL_EQUIPO.split(',')[0].trim(),
+      htmlBody: '<div style="font-family:Arial,sans-serif;color:#0E1B24;font-size:14px;line-height:1.5">' +
+        '<h2 style="color:#00476A;margin:0 0 8px">' + (dic.firme ? 'Precio confirmado · ' : 'Recibimos tu solicitud ') + folio + '</h2>' + cuerpo + wa + '</div>'
     });
   }
 
+  sh.getRange(fila, C.Detalle).setValue(aDetalle(cot));
+  sh.getRange(fila, C.Precio, 1, 2).setValues([columnasDictamen(dic)]);
   sh.getRange(fila, C.Estado).setValue('Nueva solicitud');
   if (CFG.WHATSAPP_API.activo) { try { avisarWhatsApp(folio, get('Nombre'), mxn(cot.total)); } catch (err) { console.error(err); } }
-  return { ok: true, folio };
+  return { ok: true, folio, dictamen: publico(dic) };
+}
+
+// ---------- Precio firme ----------
+/* La página propone; el servidor decide. Un precio es firme solo si:
+   1. El total recalculado aquí coincide con el que vio el cliente.
+   2. El pedido cumple los límites de la pestaña "Precio firme".
+   3. El cliente aceptó y no marcó requisitos especiales.
+   4. Llegaron todos los archivos y los STL miden lo que se cotizó (se revisa en finalizar). */
+function dictaminar(cot, cliente, previa) {
+  const d = { firme: false, activo: false, motivos: [], interno: [], vigencia: '' };
+  cot.dictamen = d;
+  let vigente;
+  try { vigente = conTecnologias(tarifasPublicadas()); } catch (e) { return d; }
+  if (!vigente.precioFirme || !vigente.precioFirme.activo) return d;
+  d.activo = true;
+
+  let cfg = vigente, ped = null;
+  try {
+    ped = recalcular(cot, vigente);
+    if (!coincide(ped, cot)) {
+      const anterior = tarifasAceptables(cot.tarifas, previa);
+      const ped2 = anterior ? recalcular(cot, anterior) : null;
+      if (ped2 && coincide(ped2, cot)) { ped = ped2; cfg = anterior; }
+      else { d.interno.push('Total mostrado al cliente: ' + cot.total + '; recalculado con tarifas vigentes: ' + ped.total.toFixed(2) + '.'); ped = null; }
+    }
+  } catch (e) { d.interno.push('No se pudo recalcular: ' + (e && e.message ? e.message : e)); ped = null; }
+  if (!ped) { d.motivos.push('No pudimos validar el precio con las tarifas vigentes.'); return d; }
+
+  normalizar(cot, ped, cfg);
+  d.motivos = evaluarPrecioFirme(ped, Object.assign({}, cfg, { precioFirme: vigente.precioFirme })).motivos;
+  if (cliente) {
+    if (cliente.especial) d.motivos.push('Pediste tolerancias, resistencia u otros requisitos especiales.');
+    if (!cliente.acepta && !d.motivos.length) d.motivos.push('Falta tu aceptación del precio firme.');
+  }
+  d.firme = !d.motivos.length;
+  const vence = new Date(); vence.setDate(vence.getDate() + cfg.vigenciaDias);
+  d.vigencia = Utilities.formatDate(vence, Session.getScriptTimeZone(), 'yyyy-MM-dd');
+  d.horas = Math.round(ped.horas * 10) / 10;
+  d.gramos = Math.round(ped.lineas.reduce((a, l) => a + (l.r.cotizable ? l.r.gramos * l.p.cant : 0), 0) * 10) / 10;
+  return d;
+}
+function publico(d) { return { activo: d.activo, firme: d.firme, motivos: d.motivos, vigencia: d.vigencia }; }
+function coincide(ped, cot) { return Math.abs(ped.total - Number(cot.total)) <= 0.05; }
+function conTecnologias(t) { return Object.assign({}, t, { tecnologias: TECNOLOGIAS }); }
+
+/** Tarifas anteriores que aún se respetan: las de un PDF firme vigente, o las reemplazadas hace menos de 24 h (página abierta durante el cambio). */
+function tarifasAceptables(version, previa) {
+  if (!/^\d{8}-\d{6}$/.test(String(version || ''))) return null;
+  const hist = ssTarifas().getSheetByName('Historial');
+  if (!hist || hist.getLastColumn() < 4) return null;
+  const v = hist.getDataRange().getValues();
+  const i = v.findIndex((r) => String(r[0]) === version);
+  if (i < 1 || !v[i][3]) return null;
+  const tz = Session.getScriptTimeZone();
+  const hoy = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd');
+  const pdf = previa && previa.tarifas === version && previa.dictamen;
+  const porPdf = pdf && pdf.firme && pdf.vigencia >= hoy;
+  const reemplazo = v[i + 1] && Utilities.parseDate(String(v[i + 1][0]), tz, 'yyyyMMdd-HHmmss');
+  const reciente = reemplazo && Date.now() - reemplazo.getTime() < 864e5;
+  return porPdf || reciente ? conTecnologias(JSON.parse(v[i][3])) : null;
+}
+
+/** Recalcula el pedido a partir de los parámetros; no confía en ningún importe de la página. */
+function recalcular(cot, cfg) {
+  const n = (x, min, max) => typeof x === 'number' && isFinite(x) && x >= min && x <= max;
+  const exige = (ok, msg) => { if (!ok) throw new Error(msg); };
+  exige(cfg.entregas.some((e) => e.id === cot.entregaId), 'entrega desconocida.');
+  const partes = cot.lineas.map((l) => {
+    const p = l.param;
+    exige(p && p.geo && p.ori, 'faltan los parámetros de ' + l.archivo + ' (página sin actualizar).');
+    const mat = cfg.materiales.find((m) => m.id === p.material), tec = Object.prototype.hasOwnProperty.call(cfg.tecnologias, p.tec) && cfg.tecnologias[p.tec];
+    exige(tec && mat && mat.tec === p.tec && mat.colores.indexOf(p.color) >= 0, 'material o color no disponible.');
+    exige(tec.calidades.some((c) => c.id === p.calidad) && cfg.acabados.some((a) => a.id === p.acabado), 'calidad o acabado no disponible.');
+    exige(n(p.cant, 1, 10000) && Math.floor(p.cant) === p.cant && n(p.relleno, 10, 100) && n(p.escala, 1, 1000) && [1, 10, 25.4].indexOf(p.unidad) >= 0, 'parámetros fuera de rango.');
+    const g = p.geo, o = p.ori;
+    exige(n(g.volume, 1e-9, 1e12) && n(g.area, 1e-9, 1e12) && Array.isArray(o.size) && o.size.length === 3 && o.size.every((x) => n(x, 1e-6, 1e6)) && n(o.ovFdm, 0, 1e15) && n(o.ovSla, 0, 1e15) && n(o.contacto, 0, 1e12), 'geometría inválida.');
+    // Límites físicos: el volumen cabe en su caja y la superficie no es menor que la de una esfera equivalente
+    exige(g.volume <= o.size[0] * o.size[1] * o.size[2] * 1.01 && Math.pow(g.area, 3) >= 36 * Math.PI * g.volume * g.volume * 0.98, 'geometría imposible.');
+    exige(esRotacion(o.R), 'orientación inválida.');
+    return Object.assign({}, p, { nombre: limpio(l.archivo).slice(0, 150) });
+  });
+  return calcularPedidoCon(partes, cot.entregaId, cfg);
+}
+function esRotacion(R) {
+  if (!Array.isArray(R) || R.length !== 9 || !R.every((x) => typeof x === 'number' && isFinite(x))) return false;
+  for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) {
+    const d = R[i * 3] * R[j * 3] + R[i * 3 + 1] * R[j * 3 + 1] + R[i * 3 + 2] * R[j * 3 + 2];
+    if (Math.abs(d - (i === j ? 1 : 0)) > 1e-3) return false;
+  }
+  return true;
+}
+
+/** Sustituye textos e importes de la página por los calculados aquí, para que correo y registro digan lo que realmente se cobró. */
+function normalizar(cot, ped, cfg) {
+  const r2 = (v) => Math.round(v * 100) / 100;
+  cot.tarifas = cfg.version;
+  cot.piezas = ped.piezas; cot.subtotal = r2(ped.subtotal); cot.iva = r2(ped.iva); cot.total = r2(ped.total);
+  cot.entrega = ped.entrega.nombre + ' (' + ped.plazo.texto + ')';
+  ped.lineas.forEach(({ p, r }, i) => {
+    Object.assign(cot.lineas[i], {
+      archivo: p.nombre, tecnologia: r.tec.corto, material: r.mat.nombre, color: cfg.colores[p.color].nombre,
+      calidad: r.cal.nombre + ' ' + r.cal.capa + ' mm', relleno: p.tec === 'fdm' ? p.relleno + ' %' : '—',
+      acabado: cfg.acabados.find((a) => a.id === p.acabado).nombre.split(' —')[0],
+      medidas: r.size.map((v) => v.toFixed(1)).join(' × ') + ' mm', peso_g: Math.round(r.gramos * 10) / 10,
+      cantidad: p.cant, unitario: r.cotizable ? r2(r.unitario) : null, importe: r.cotizable ? r2(r.importe) : null
+    });
+    delete cot.lineas[i].verif;
+  });
+}
+
+/** Mide el archivo recibido y anota el resultado en la línea: 'ok', 'step' (no medible aquí), 'difiere' o 'error'. */
+function anotarVerificacion(fila, indice, bytes, nombre) {
+  const cot = leerDetalle(fila);
+  if (!cot || !cot.dictamen || !cot.dictamen.firme) return;
+  const l = cot.lineas[indice];
+  if (!l || l.verif === 'difiere') return;
+  l.verif = verificarModelo(bytes, nombre, l.param);
+  hoja().getRange(fila, C.Detalle).setValue(aDetalle(cot));
+}
+function verificarModelo(bytes, nombre, p) {
+  try {
+    const u8 = new Uint8Array(bytes);
+    const texto = (u) => Utilities.newBlob(Array.from(new Int8Array(u.buffer, u.byteOffset, u.length))).getDataAsString();
+    if (!/\.stl$/i.test(nombre)) return /ISO-10303-21/.test(texto(u8.slice(0, 512))) ? 'step' : 'difiere';
+    const tris = parseSTL(u8.buffer, texto);
+    const st = meshStats(tris);
+    const o = statsOrientacion(tris, p.ori.R, [0, 1, 2].map((i) => (st.min[i] + st.max[i]) / 2));
+    const igual = (a, b) => Math.abs(a - b) <= 0.001 * Math.max(Math.abs(a), Math.abs(b)) + 0.001;
+    return !st.abierta && igual(st.volume, p.geo.volume) && igual(st.area, p.geo.area) && o.size.every((v, i) => igual(v, p.ori.size[i])) &&
+      igual(o.ovFdm, p.ori.ovFdm) && igual(o.ovSla, p.ori.ovSla) ? 'ok' : 'difiere';
+  } catch (e) { console.error(e); return 'error'; }
+}
+
+/** Última palabra al terminar el envío: un precio firme se conserva solo si todos los archivos llegaron y coinciden. */
+function dictamenFinal(cot) {
+  const d = cot.dictamen || { firme: false, motivos: [] };
+  if (!d.firme) return d;
+  (cot.lineas || []).forEach((l) => {
+    if (l.verif === 'ok' || l.verif === 'step') return;
+    d.motivos.push(l.archivo + ': ' + (l.verif === 'difiere' ? 'el archivo recibido no coincide con el que se cotizó.' : l.verif === 'error' ? 'no pudimos medir el archivo automáticamente.' : 'no recibimos el archivo.'));
+  });
+  d.firme = !d.motivos.length;
+  return d;
 }
 
 // ---------- WhatsApp Cloud API (opcional) ----------
@@ -206,7 +397,30 @@ function props() { return PropertiesService.getScriptProperties(); }
 function hoja() {
   const id = props().getProperty('HOJA_ID');
   if (!id) throw new Error('El servidor no está configurado. Ejecuta configurar().');
-  return SpreadsheetApp.openById(id).getSheets()[0];
+  const sh = SpreadsheetApp.openById(id).getSheets()[0];
+  asegurarColumnas(sh);
+  return sh;
+}
+/** Agrega las columnas nuevas a un registro creado con una versión anterior, sin pisar las que el equipo haya añadido a la derecha. */
+let columnasListas = false;
+function asegurarColumnas(sh) {
+  if (columnasListas) return;
+  const listo = () => sh.getMaxColumns() > COLS_V2 && sh.getRange(1, COLS_V2 + 1).getValue() === COLS[COLS_V2];
+  if (!listo()) {
+    const lock = LockService.getScriptLock();
+    lock.waitLock(20000);
+    try {
+      if (!listo()) {
+        const n = COLS.length - COLS_V2;
+        sh.insertColumnsAfter(COLS_V2, n);
+        const r = sh.getRange(1, COLS_V2 + 1, 1, n);
+        sh.showColumns(COLS_V2 + 1, n);
+        r.setValues([COLS.slice(COLS_V2)]).setFontWeight('bold');
+        SpreadsheetApp.flush();
+      }
+    } finally { lock.releaseLock(); }
+  }
+  columnasListas = true;
 }
 function raiz() { return DriveApp.getFolderById(props().getProperty('CARPETA_ID')); }
 function formatoFolio(n) { return CFG.PREFIJO + String(n).padStart(CFG.DIGITOS, '0'); }
@@ -245,7 +459,45 @@ function llenarCotizacion(f, cot) {
   f[C.Subtotal - 1] = Number(cot.subtotal) || 0;
   f[C.Total - 1] = Number(cot.total) || 0;
   f[C.Entrega - 1] = limpio(cot.entrega);
-  f[C.Detalle - 1] = JSON.stringify(cot).slice(0, 49000);
+  f[C.Detalle - 1] = aDetalle(cot);
+  const dic = cot.dictamen || {};
+  const col = columnasDictamen(dic);
+  f[C.Precio - 1] = col[0]; f[C['Motivos de revisión'] - 1] = col[1];
+  f[C['Horas est.'] - 1] = dic.horas || ''; f[C['Gramos est.'] - 1] = dic.gramos || '';
+}
+/** JSON para la celda Detalle (límite de Google: 50 000 caracteres). Nunca se corta a la mitad. */
+function aDetalle(cot) {
+  const c = Object.assign({}, cot);
+  delete c.texto;
+  let j = JSON.stringify(c);
+  if (j.length > 49000) { c.lineas = c.lineas.map((l) => { const x = Object.assign({}, l); delete x.param; return x; }); j = JSON.stringify(c); }
+  if (j.length > 49000) throw new Error('La cotización es demasiado grande. Divídela en varias solicitudes.');
+  return j;
+}
+function leerDetalle(fila) { try { return JSON.parse(valor(fila, 'Detalle')); } catch (e) { return null; } }
+function columnasDictamen(d) { return [d.firme ? 'Firme' : 'Por confirmar', (d.motivos || []).concat(d.interno || []).join('\n').slice(0, 5000)]; }
+function listaHtml(titulo, items) {
+  return items && items.length ? '<p style="margin-bottom:4px"><b>' + titulo + ':</b></p><ul style="margin-top:0">' + items.map((m) => '<li>' + esc(m) + '</li>').join('') + '</ul>' : '';
+}
+function avisoEquipo(dic, cot) {
+  const step = (cot.lineas || []).filter((l) => l.verif === 'step').map((l) => l.archivo);
+  return dic.firme
+    ? '<p style="background:#E0FBF4;color:#006B53;padding:8px 12px"><b>Precio firme.</b> El cliente ya lo aceptó; vence el ' + esc(dic.vigencia) + '. No hace falta confirmarlo.</p>' +
+      (step.length ? '<p>Archivos STEP: el servidor no puede medirlos. Al laminar, compara contra el peso cotizado: ' + esc(step.join(', ')) + '.</p>' : '')
+    : '<p style="background:#FFF4E0;color:#A15300;padding:8px 12px"><b>Precio por confirmar.</b></p>' + listaHtml('Motivos', (dic.motivos || []).concat(dic.interno || []));
+}
+function textoResumen(folio, f, cot) {
+  const get = (k) => f[C[k] - 1], m = (v) => v == null ? 'cotización manual' : '$' + Number(v).toFixed(2);
+  const dic = cot.dictamen || {};
+  const L = ['Solicitud de producción — ' + folio, 'Precio: ' + (dic.firme ? 'FIRME hasta ' + dic.vigencia : 'POR CONFIRMAR'),
+    'Cliente: ' + get('Nombre') + (get('Empresa') ? ' (' + get('Empresa') + ')' : ''), 'Correo: ' + get('Correo') + '  Tel.: ' + (get('Teléfono') || '—'), '', 'Piezas:'];
+  cot.lineas.forEach((l, i) => L.push((i + 1) + '. ' + l.archivo + ' — ' + l.medidas + ' (orientación ' + l.orientacion + ')',
+    '   ' + l.tecnologia + ' ' + l.material + ', ' + l.color + ', ' + l.calidad + ', relleno ' + l.relleno + ', ' + l.acabado,
+    '   Cantidad ' + l.cantidad + ' — ' + m(l.unitario) + ' c/u = ' + m(l.importe) + ' · ' + l.peso_g + ' g c/u'));
+  L.push('', 'Entrega: ' + cot.entrega, 'Subtotal: ' + m(cot.subtotal), 'IVA: ' + m(cot.iva), 'Total: ' + m(cot.total));
+  if (dic.motivos && dic.motivos.length) L.push('', 'Motivos de revisión:', ...dic.motivos.map((x) => '- ' + x));
+  if (get('Notas')) L.push('', 'Notas: ' + get('Notas'));
+  return L.join('\n');
 }
 function limpio(s) { return String(s == null ? '' : s).trim(); }
 function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
@@ -276,7 +528,20 @@ const TABLAS = {
   Descuentos: ['Desde (piezas)', 'Descuento'],
   Entregas: ['Activo', 'Nombre', 'Plazo (texto)', 'Factor de precio', 'Días mín.', 'Días máx.', 'Margen (días)']
 };
-const TECNOLOGIAS_VALIDAS = ['fdm', 'sla'];   // deben existir en CONFIG.tecnologias de index.html
+const TECNOLOGIAS_VALIDAS = Object.keys(TECNOLOGIAS);
+
+// Pestaña "Precio firme": [clave, etiqueta, valor inicial, mínimo, máximo]
+const REGLAS_FIRME = [
+  ['totalMax', 'Total máximo del pedido con IVA (MXN)', 5000, 0, 1e7],
+  ['horasPiezaMax', 'Horas máximas de una impresión', 24, 0, 1000],
+  ['horasPedidoMax', 'Horas máximas de impresión del pedido', 80, 0, 100000],
+  ['piezasMax', 'Piezas máximas del pedido', 50, 1, 10000],
+  ['soporteMax', 'Soportes máximos (fracción del peso)', 0.35, 0, 1],
+  ['espesorMinFdm', 'Espesor promedio mínimo en filamento (mm)', 1.2, 0, 50],
+  ['espesorMinSla', 'Espesor promedio mínimo en resina (mm)', 0.8, 0, 50],
+  ['esbeltezMax', 'Altura máxima respecto al lado menor de la base (veces)', 8, 1, 1000]
+];
+const FIRME_ACTIVO = 'Activo (Sí / No)', FIRME_MATERIALES = 'Materiales que siempre se revisan', FIRME_ACABADOS = 'Acabados que siempre se revisan';
 
 const TARIFAS_SEED = {
   General: [[H_GEN.moneda, 'MXN'], [H_GEN.iva, 0.16], [H_GEN.cargoPreparacion, 100], [H_GEN.pedidoMinimo, 240], [H_GEN.vigenciaDias, 15], [H_GEN.desperdicio, 0.05], [H_GEN.horasProduccionDia, 20]],
@@ -356,6 +621,22 @@ function configurarTarifas() {
   Logger.log('Versión publicada: ' + r.tarifas.version);
 }
 
+/** Ejecútala una vez: agrega la pestaña "Precio firme". No publica: revisa los límites y usa Cotizador → Publicar cambios para activarla. */
+function configurarPrecioFirme() {
+  const ss = ssTarifas();
+  if (ss.getSheetByName('Precio firme')) { Logger.log('La pestaña ya existe: ' + ss.getUrl()); return; }
+  const filas = [['Parámetro', 'Valor'], [FIRME_ACTIVO, 'Sí']].concat(REGLAS_FIRME.map((r) => [r[1], r[2]]), [
+    [FIRME_MATERIALES, 'Nylon con fibra de carbono (PA-CF)'],
+    [FIRME_ACABADOS, 'Lijado de superficies visibles, Lijado + primer para pintar']
+  ]);
+  const sh = ss.insertSheet('Precio firme');
+  sh.getRange(1, 1, filas.length, 2).setValues(filas);
+  sh.getRange(1, 1, 1, 2).setFontWeight('bold').setBackground('#00476A').setFontColor('#FFFFFF');
+  sh.getRange(1 + 1 + 5, 2).setNumberFormat('0%');
+  sh.setFrozenRows(1); sh.setColumnWidth(1, 400); sh.setColumnWidth(2, 420);
+  Logger.log('Pestaña creada. Revisa los límites y publica: ' + ss.getUrl());
+}
+
 function menuTarifas() {
   SpreadsheetApp.getUi().createMenu('Cotizador')
     .addItem('Publicar cambios', 'publicarTarifas')
@@ -432,6 +713,8 @@ function construirTarifasDeHoja() {
     datos[n] = t.filas;
   });
   if (errores.length) return { errores, tarifas: null };
+  const pf = ss.getSheetByName('Precio firme');
+  datos.PrecioFirme = pf ? pf.getDataRange().getValues().slice(1) : null;
   aplicarRellenoColores(ss, datos.Colores);
   const r = armarTarifas(datos);
   if (!r.errores.length) sincronizarColores(ss, datos.Colores);
@@ -555,6 +838,31 @@ function armarTarifas(d) {
   if (!t.entregas.length) err('Entregas', 0, 'debe haber al menos una entrega activa.');
   if (new Set(t.entregas.map((e) => e.id)).size !== t.entregas.length) err('Entregas', 0, 'hay nombres repetidos.');
 
+  if (d.PrecioFirme) {
+    const m = {}, P = 'Precio firme';
+    d.PrecioFirme.forEach((f) => { m[String(f[0]).trim()] = f[1]; });
+    const act = m[FIRME_ACTIVO] === true ? 'si' : slug(m[FIRME_ACTIVO] === undefined ? '' : m[FIRME_ACTIVO]);
+    if (act !== 'si' && act !== 'no' && m[FIRME_ACTIVO] !== false) err(P, 0, '"' + FIRME_ACTIVO + '" debe ser Sí o No.');
+    const f = { activo: act === 'si' };
+    REGLAS_FIRME.forEach((r) => {
+      const v = m[r[1]] === undefined ? NaN : r[0] === 'soporteMax' ? pct(m[r[1]] === '' ? 'x' : m[r[1]]) : num(m[r[1]]);
+      if (!esNum(v, r[3], r[4])) err(P, 0, '"' + r[1] + '" falta o está fuera de rango.');
+      f[r[0]] = v;
+    });
+    // Un nombre mal escrito dejaría pasar un material sin revisión: se valida contra todas las filas, activas o no
+    const lista = (etq, filas) => {
+      if (m[etq] === undefined) { err(P, 0, 'falta "' + etq + '".'); return []; }
+      const conocidos = filas.map((x) => slug(x.Nombre));
+      return String(m[etq]).split(',').map((x) => x.trim()).filter(String).map((x) => {
+        if (conocidos.indexOf(slug(x)) < 0) err(P, 0, '"' + x + '" no existe (en "' + etq + '").');
+        return slug(x);
+      });
+    };
+    f.materialesRevision = lista(FIRME_MATERIALES, d.Materiales);
+    f.acabadosRevision = lista(FIRME_ACABADOS, d.Acabados);
+    t.precioFirme = f;
+  }
+
   return { errores, tarifas: errores.length ? null : t };
 }
 
@@ -567,10 +875,16 @@ function guardarPublicacion(t) {
   const ss = ssTarifas();
   let sh = ss.getSheetByName('_Publicado');
   if (!sh) { sh = ss.insertSheet('_Publicado'); sh.hideSheet(); sh.getRange('A1:C1').setValues([['JSON publicado', 'Versión', 'Fecha']]); }
+  const saliente = sh.getRange('A2:B2').getValues()[0];
   sh.getRange('A2:C2').setValues([[json, t.version, t.publicadoEn]]);
   const hist = ss.getSheetByName('Historial') || ss.insertSheet('Historial');
-  if (hist.getLastRow() === 0) hist.getRange(1, 1, 1, 3).setValues([['Versión', 'Fecha', 'Usuario']]).setFontWeight('bold');
-  hist.appendRow([t.version, t.publicadoEn, Session.getEffectiveUser().getEmail()]);
+  // La columna Tarifas conserva cada versión para respetar los precios firmes ya emitidos
+  hist.getRange(1, 1, 1, 4).setValues([['Versión', 'Fecha', 'Usuario', 'Tarifas']]).setFontWeight('bold');
+  if (saliente[0]) {
+    const v = hist.getDataRange().getValues(), i = v.findIndex((r) => String(r[0]) === String(saliente[1]));
+    if (i > 0 && !v[i][3]) hist.getRange(i + 1, 4).setValue(saliente[0]);
+  }
+  hist.appendRow([t.version, t.publicadoEn, Session.getEffectiveUser().getEmail(), json]);
   const cache = CacheService.getScriptCache();
   cache.remove('tarifas');
   cache.put('tarifas', json, 21600);

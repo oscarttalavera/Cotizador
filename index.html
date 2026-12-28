@@ -204,6 +204,11 @@ input[type=range]{ width:100%; accent-color:var(--azul); height:28px; }
 .total .caj-etq{ color:var(--azul-200); color:#B7CCD8; }
 .total .monto{ font:500 clamp(30px,3vw,36px)/1.1 var(--mono); color:var(--verde); font-variant-numeric:tabular-nums; }
 .total .det{ font:400 12px/1.4 var(--mono); color:#B7CCD8; }
+.total .etq{ justify-self:start; margin-top:6px; color:#FFFFFF; }
+.total .etq.ok{ color:var(--azul); background:var(--verde); border-color:var(--verde); }
+.aviso ul{ margin:4px 0 0; padding-left:18px; color:var(--tinta); }
+.campo > .marcar{ font-weight:400; justify-content:start; display:grid; grid-template-columns:20px 1fr; gap:10px; align-items:start; font-size:14px; line-height:1.4; cursor:pointer; }
+.marcar input{ width:18px; height:18px; margin:1px 0 0; accent-color:var(--azul); }
 .entrega{ padding:12px; border-bottom:1px solid var(--filete); }
 .botones{ display:grid; gap:8px; padding:12px; }
 .aviso{ margin:12px; padding:10px 12px; border:1px solid currentColor; border-radius:2px; font-size:13px; line-height:1.45; }
@@ -394,6 +399,7 @@ dialog::backdrop{ background:rgba(4,32,47,.55); }
             <span class="caj-etq">Total con IVA</span>
             <span class="monto" id="total">$0.00</span>
             <span class="det" id="total-det">Sube un modelo para calcular</span>
+            <span class="etq" id="total-firme" role="status" hidden></span>
           </div>
           <div class="botones">
             <button class="btn" type="button" id="btn-solicitar" disabled>Solicitar producción</button>
@@ -406,7 +412,7 @@ dialog::backdrop{ background:rgba(4,32,47,.55); }
 </main>
 
 <footer class="pie">
-  <div><h3>Cómo calculamos el precio</h3><p>Medimos el volumen y la superficie reales de tu modelo, estimamos material, soportes y horas de máquina, y aplicamos las tarifas vigentes. El precio final se confirma al revisar el archivo.</p></div>
+  <div><h3>Cómo calculamos el precio</h3><p>Medimos el volumen y la superficie reales de tu modelo, estimamos material, soportes y horas de máquina, y aplicamos las tarifas vigentes. <span id="pie-precio">El precio final se confirma al revisar el archivo.</span></p></div>
   <div><h3>Tus archivos</h3><p>El análisis ocurre en tu navegador. Solo compartes el modelo cuando envías la solicitud de producción.</p></div>
   <div><h3>¿Pieza grande o requisitos especiales?</h3><p>Si tu modelo no cabe en nuestras máquinas o necesitas un material que no aparece, envía la solicitud y lo cotizamos por separado.</p></div>
 </footer>
@@ -416,7 +422,7 @@ dialog::backdrop{ background:rgba(4,32,47,.55); }
 
   <form id="dlg-form" novalidate onsubmit="return false">
     <div class="dlg-cuerpo">
-      <p class="ayuda" style="font-size:14px;color:var(--tinta-2)">Enviaremos tu cotización y tus archivos a nuestro equipo. Revisamos el modelo y te confirmamos precio y fecha de entrega.</p>
+      <p class="ayuda" id="s-intro" style="font-size:14px;color:var(--tinta-2)">Enviaremos tu cotización y tus archivos a nuestro equipo. Revisamos el modelo y te confirmamos precio y fecha de entrega.</p>
       <div class="fila2">
         <div class="campo"><label for="s-nombre">Nombre</label><input type="text" id="s-nombre" required autocomplete="name"></div>
         <div class="campo"><label for="s-empresa">Empresa (opcional)</label><input type="text" id="s-empresa" autocomplete="organization"></div>
@@ -425,7 +431,11 @@ dialog::backdrop{ background:rgba(4,32,47,.55); }
         <div class="campo"><label for="s-correo">Correo</label><input type="email" id="s-correo" required autocomplete="email"></div>
         <div class="campo"><label for="s-tel">Teléfono / WhatsApp</label><input type="tel" id="s-tel" autocomplete="tel"></div>
       </div>
-      <div class="campo"><label for="s-notas">Notas para el equipo (opcional)</label><textarea id="s-notas" placeholder="Tolerancias, uso de la pieza, esfuerzos que soporta, fecha límite…"></textarea></div>
+      <div class="campo"><label for="s-notas">Notas para el equipo (opcional)</label><textarea id="s-notas" placeholder="Tolerancias, uso de la pieza, esfuerzos que soporta, fecha límite…"></textarea><p class="ayuda" id="s-notas-ayuda" hidden>Las notas no modifican el precio firme. Si pides algo especial, marca la primera casilla.</p></div>
+      <div class="campo" id="s-firme" hidden>
+        <label class="marcar"><input type="checkbox" id="s-especial"><span>Mi pieza necesita tolerancias críticas, soportar cargas o algo fuera de lo estándar. Prefiero que el equipo revise el precio.</span></label>
+        <label class="marcar" id="s-acepta-wrap"><input type="checkbox" id="s-acepta"><span id="s-acepta-txt"></span></label>
+      </div>
       <div class="trampa" aria-hidden="true"><label for="s-sitio">Sitio web</label><input type="text" id="s-sitio" tabindex="-1" autocomplete="off"></div>
       <p class="ayuda" id="s-archivos"></p>
       <div id="s-error"></div>
@@ -482,6 +492,7 @@ const CONFIG = {
   contacto: { email: "", whatsapp: "526145516027" },
   wasmUrl: "occt-import-js.wasm",
 
+  // Respaldo: con el servidor activo mandan los valores de TECNOLOGIAS en Codigo.gs
   tecnologias: {
     fdm: {
       nombre: "Filamento", corto: "FDM",
@@ -548,12 +559,13 @@ const CONFIG = {
 const TARIFAS_CLAVES = ["moneda", "iva", "cargoPreparacion", "pedidoMinimo", "vigenciaDias", "desperdicio", "horasProduccionDia", "materiales", "colores", "acabados", "descuentosCantidad", "entregas"];
 function tarifasValidas(t) {
   try {
+    const tecs = t && t.tecnologias || CONFIG.tecnologias;
     const n = (v, min = 0) => typeof v === "number" && isFinite(v) && v >= min;
     if (!t || typeof t !== "object" || !t.version) return false;
     if (!/^[A-Z]{3}$/.test(t.moneda) || !n(t.iva) || !n(t.cargoPreparacion) || !n(t.pedidoMinimo) || !n(t.vigenciaDias, 1) || !n(t.desperdicio) || !n(t.horasProduccionDia, 1)) return false;
     if (!t.colores || !Object.keys(t.colores).length || !Object.values(t.colores).every((c) => c.nombre && /^#[0-9a-fA-F]{6}$/.test(c.hex))) return false;
-    if (!Array.isArray(t.materiales) || !t.materiales.every((m) => m.id && m.nombre && CONFIG.tecnologias[m.tec] && n(m.densidad, 0.01) && n(m.precioKg) && n(m.tarifaHora) && Array.isArray(m.colores) && m.colores.length && m.colores.every((c) => t.colores[c]))) return false;
-    if (!Object.keys(CONFIG.tecnologias).every((tc) => t.materiales.some((m) => m.tec === tc))) return false;
+    if (!Array.isArray(t.materiales) || !t.materiales.every((m) => m.id && m.nombre && tecs[m.tec] && n(m.densidad, 0.01) && n(m.precioKg) && n(m.tarifaHora) && Array.isArray(m.colores) && m.colores.length && m.colores.every((c) => t.colores[c]))) return false;
+    if (!Object.keys(tecs).every((tc) => t.materiales.some((m) => m.tec === tc))) return false;
     if (!Array.isArray(t.acabados) || !t.acabados.length || !t.acabados.every((a) => a.id && a.nombre && n(a.porCm2))) return false;
     if (!Array.isArray(t.descuentosCantidad) || !t.descuentosCantidad.length || !t.descuentosCantidad.every((d) => n(d.desde, 1) && n(d.pct))) return false;
     if (!Array.isArray(t.entregas) || !t.entregas.length || !t.entregas.every((e) => e.id && e.nombre && n(e.factor, 1) && n(e.diasMin) && n(e.diasMax) && n(e.margen))) return false;
@@ -581,42 +593,14 @@ async function cargarTarifas() {
       if (c && Date.now() - c.ts < 7 * 864e5 && tarifasValidas(c.t)) t = c.t;
     } catch (e) { /* sin copia */ }
   }
-  if (t) { for (const k of TARIFAS_CLAVES) CONFIG[k] = t[k]; CONFIG.tarifasVersion = t.version; }
+  if (t) { for (const k of TARIFAS_CLAVES) CONFIG[k] = t[k]; if (t.tecnologias) CONFIG.tecnologias = t.tecnologias; CONFIG.precioFirme = t.precioFirme || null; CONFIG.tarifasVersion = t.version; }
   else CONFIG.tarifasVersion = "base";
 }
 const TARIFAS_LISTAS = cargarTarifas();
 </script>
+<script src="motor.js?v=1"></script>
 <script>
 // ===== Motor geométrico (sin dependencias) =====
-function parseSTL(buffer) {
-  const dv = new DataView(buffer);
-  const isBinary = (() => {
-    if (buffer.byteLength < 84) return false;
-    const n = dv.getUint32(80, true);
-    if (84 + n * 50 === buffer.byteLength) return true;
-    const head = new TextDecoder().decode(new Uint8Array(buffer, 0, Math.min(512, buffer.byteLength)));
-    return !/^\s*solid[\s\S]*facet/i.test(head);
-  })();
-  if (isBinary) {
-    const n = dv.getUint32(80, true);
-    if (84 + n * 50 > buffer.byteLength) throw new Error("El archivo STL está incompleto o dañado.");
-    const pos = new Float32Array(n * 9);
-    let o = 84;
-    for (let i = 0; i < n; i++) {
-      o += 12;
-      for (let j = 0; j < 9; j++) { pos[i * 9 + j] = dv.getFloat32(o, true); o += 4; }
-      o += 2;
-    }
-    return pos;
-  }
-  const text = new TextDecoder().decode(buffer);
-  const re = /vertex\s+([-+\d.eE]+)\s+([-+\d.eE]+)\s+([-+\d.eE]+)/g;
-  const arr = []; let m;
-  while ((m = re.exec(text))) arr.push(+m[1], +m[2], +m[3]);
-  if (arr.length < 9) throw new Error("No se encontraron triángulos en el archivo STL.");
-  return new Float32Array(arr.slice(0, arr.length - (arr.length % 9)));
-}
-
 // Convierte mallas de occt-import-js en un arreglo de triángulos no indexado
 function occtToTriangles(result) {
   if (!result || !result.success) throw new Error("No se pudo leer el archivo STEP. Verifica que sea un sólido válido.");
@@ -633,49 +617,6 @@ function occtToTriangles(result) {
   }
   if (!total) throw new Error("El archivo STEP no contiene geometría sólida.");
   return out;
-}
-
-// Volumen (tetraedros con signo), área, caja envolvente
-function meshStats(pos) {
-  let vol = 0, area = 0;
-  let minX = Infinity, minY = Infinity, minZ = Infinity, maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
-  for (let i = 0; i < pos.length; i += 9) {
-    const ax = pos[i], ay = pos[i + 1], az = pos[i + 2];
-    const bx = pos[i + 3], by = pos[i + 4], bz = pos[i + 5];
-    const cx = pos[i + 6], cy = pos[i + 7], cz = pos[i + 8];
-    vol += (ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx)) / 6;
-    const ux = bx - ax, uy = by - ay, uz = bz - az, vx = cx - ax, vy = cy - ay, vz = cz - az;
-    const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
-    area += Math.sqrt(nx * nx + ny * ny + nz * nz) / 2;
-    if (ax < minX) minX = ax; if (bx < minX) minX = bx; if (cx < minX) minX = cx;
-    if (ay < minY) minY = ay; if (by < minY) minY = by; if (cy < minY) minY = cy;
-    if (az < minZ) minZ = az; if (bz < minZ) minZ = bz; if (cz < minZ) minZ = cz;
-    if (ax > maxX) maxX = ax; if (bx > maxX) maxX = bx; if (cx > maxX) maxX = cx;
-    if (ay > maxY) maxY = ay; if (by > maxY) maxY = by; if (cy > maxY) maxY = cy;
-    if (az > maxZ) maxZ = az; if (bz > maxZ) maxZ = bz; if (cz > maxZ) maxZ = cz;
-  }
-  // Integral de voladizos (área proyectada × altura) para estimar soportes
-  let ovFdm = 0, ovSla = 0;
-  for (let i = 0; i < pos.length; i += 9) {
-    const ax = pos[i], ay = pos[i + 1], az = pos[i + 2];
-    const ux = pos[i + 3] - ax, uy = pos[i + 4] - ay, uz = pos[i + 5] - az;
-    const vx = pos[i + 6] - ax, vy = pos[i + 7] - ay, vz = pos[i + 8] - az;
-    const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
-    const len = Math.sqrt(nx * nx + ny * ny + nz * nz);
-    if (!len) continue;
-    const cz = nz / len;
-    if (cz >= -0.5) continue;
-    const h = (az + pos[i + 5] + pos[i + 8]) / 3 - minZ;
-    if (h < 0.3) continue;
-    const proj = Math.abs(nz) / 2 * h;
-    ovSla += proj;
-    if (cz < -0.7071) ovFdm += proj;
-  }
-  return {
-    volume: Math.abs(vol), area, triangles: pos.length / 9, ovFdm, ovSla,
-    size: [maxX - minX, maxY - minY, maxZ - minZ],
-    min: [minX, minY, minZ], max: [maxX, maxY, maxZ]
-  };
 }
 
 
@@ -718,44 +659,6 @@ function rotacionBase(d) {
     vz + f * (vx * vy), 1 + f * (-(vx * vx + vz * vz)), -vx + f * (vy * vz),
     -vy + f * (vx * vz), vx + f * (vy * vz), 1 + f * (-(vx * vx + vy * vy))
   ];
-}
-
-// Medidas dependientes de la orientación: caja, voladizos y área de contacto con la cama
-function statsOrientacion(pos, R, c) {
-  const [r0, r1, r2, r3, r4, r5, r6, r7, r8] = R;
-  const cx = c[0], cy = c[1], cz = c[2];
-  let minX = Infinity, minY = Infinity, minZ = Infinity, maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
-  for (let i = 0; i < pos.length; i += 3) {
-    const x = pos[i] - cx, y = pos[i + 1] - cy, z = pos[i + 2] - cz;
-    const X = r0 * x + r1 * y + r2 * z, Y = r3 * x + r4 * y + r5 * z, Z = r6 * x + r7 * y + r8 * z;
-    if (X < minX) minX = X; if (X > maxX) maxX = X;
-    if (Y < minY) minY = Y; if (Y > maxY) maxY = Y;
-    if (Z < minZ) minZ = Z; if (Z > maxZ) maxZ = Z;
-  }
-  const tol = Math.max(0.05, (maxZ - minZ) * 0.0005);
-  let ovFdm = 0, ovSla = 0, contacto = 0;
-  const zr = new Float64Array(3);
-  for (let i = 0; i < pos.length; i += 9) {
-    for (let k = 0; k < 3; k++) {
-      const j = i + k * 3;
-      zr[k] = r6 * (pos[j] - cx) + r7 * (pos[j + 1] - cy) + r8 * (pos[j + 2] - cz);
-    }
-    const ax = pos[i], ay = pos[i + 1], az = pos[i + 2];
-    const ux = pos[i + 3] - ax, uy = pos[i + 4] - ay, uz = pos[i + 5] - az;
-    const vx = pos[i + 6] - ax, vy = pos[i + 7] - ay, vz = pos[i + 8] - az;
-    const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
-    const len = Math.sqrt(nx * nx + ny * ny + nz * nz);
-    if (!len) continue;
-    const NZ = (r6 * nx + r7 * ny + r8 * nz) / len; // componente Z de la normal rotada
-    if (NZ >= -0.5) continue;
-    const proj = -NZ * len / 2;
-    const h = (zr[0] + zr[1] + zr[2]) / 3 - minZ;
-    if (NZ < -0.9995 && zr[0] - minZ < tol && zr[1] - minZ < tol && zr[2] - minZ < tol) { contacto += proj; continue; }
-    if (h < 0.3) continue;
-    ovSla += proj * h;
-    if (NZ < -0.7071) ovFdm += proj * h;
-  }
-  return { size: [maxX - minX, maxY - minY, maxZ - minZ], min: [minX, minY, minZ], max: [maxX, maxY, maxZ], ovFdm, ovSla, contacto };
 }
 
 // Triángulos coplanares con uno dado (para resaltar la cara que el usuario señala)
@@ -803,103 +706,17 @@ const hayBackend = () => /^https:\/\//.test(CONFIG.backend.url || "");
 // ---------- Estado ----------
 const hoy = new Date();
 const vig = new Date(hoy.getTime() + CONFIG.vigenciaDias * 864e5);
-const state = { parts: [], sel: null, entrega: CONFIG.entregas[0].id, seq: 0, folio: null, token: null, firmaFolio: null, cliente: null };
+const state = { parts: [], sel: null, entrega: CONFIG.entregas[0].id, seq: 0, folio: null, token: null, firmaFolio: null, cliente: null, dictamen: null };
 $("fecha").textContent = iso(hoy);
 $("vigencia").textContent = iso(vig);
 
 // ---------- Cálculo ----------
-function descuentoPara(cant) { let pct = 0; for (const d of CONFIG.descuentosCantidad) if (cant >= d.desde) pct = d.pct; return pct; }
-function escalaDe(p) { return p.unidad * p.escala / 100; }
-function cabe(size, vol) {
-  // La orientación (qué cara va abajo) ya está fijada; solo se permite girar sobre Z.
-  return (size[0] <= vol[0] && size[1] <= vol[1] && size[2] <= vol[2]) || (size[1] <= vol[0] && size[0] <= vol[1] && size[2] <= vol[2]);
-}
-function calcular(p, ori = p.ori) {
-  const tec = CONFIG.tecnologias[p.tec];
-  const mat = matById(p.material);
-  const cal = tec.calidades.find((c) => c.id === p.calidad) || tec.calidades[1];
-  const s = escalaDe(p);
-  const V = p.geo.volume * s ** 3, A = p.geo.area * s * s;
-  const size = ori.size.map((v) => v * s);
-  const cabeEn = cabe(size, tec.volumen);
-  let impreso, soporte, horasUnidad, placas = null;
-  if (p.tec === "fdm") {
-    const shell = Math.min(V, A * tec.paredes);
-    impreso = shell + (V - shell) * p.relleno / 100;
-    soporte = ori.ovFdm * s ** 3 * 0.15;
-    const seg = impreso / cal.flujo + soporte / (cal.flujo * 1.5) + (size[2] / cal.capa) * tec.segundosPorCapa + tec.calentamiento;
-    horasUnidad = seg / 3600;
-  } else {
-    impreso = V;
-    soporte = ori.ovSla * s ** 3 * 0.08 + V * 0.05;
-    const segPlaca = (size[2] / cal.capa) * tec.segundosPorCapa + tec.preparacion;
-    const porPlaca = Math.max(1, Math.floor(tec.volumen[0] * tec.volumen[1] * tec.ocupacionPlaca / Math.max(1, size[0] * size[1])));
-    placas = Math.ceil(p.cant / porPlaca);
-    horasUnidad = placas * segPlaca / 3600 / p.cant;
-  }
-  const gramos = (impreso + soporte) * (1 + CONFIG.desperdicio) * mat.densidad / 1000;
-  const gramosSoporte = soporte * mat.densidad / 1000;
-  const acabado = CONFIG.acabados.find((a) => a.id === p.acabado) || CONFIG.acabados[0];
-  const cMaterial = gramos / 1000 * mat.precioKg;
-  const cMaquina = horasUnidad * mat.tarifaHora;
-  const cAcabado = (A / 100) * acabado.porCm2;
-  const base = cMaterial + cMaquina + cAcabado;
-  const desc = descuentoPara(p.cant);
-  const entrega = CONFIG.entregas.find((e) => e.id === state.entrega);
-  const unitario = base * (1 - desc) * entrega.factor;
-  const avisos = [];
-  if (!cabeEn) avisos.push({ tipo: "err", txt: `En esta orientación no cabe en el área de impresión (${tec.volumen.join(" × ")} mm). Prueba otra cara base; si no, la cotizamos por separado; puede dividirse en partes.` });
-  if (Math.max(...size) < 2) avisos.push({ tipo: "warn", txt: "Mide menos de 2 mm. Revisa las unidades del archivo." });
-  const minPared = p.tec === "fdm" ? 0.8 : 0.4;
-  if (Math.min(...size) < minPared) avisos.push({ tipo: "warn", txt: `Tiene un espesor menor a ${minPared} mm; podría no imprimirse bien.` });
-  return { V, A, size, gramos, gramosSoporte, horasUnidad, placas, cal, mat, tec, cMaterial, cMaquina, cAcabado, base, desc, unitario, importe: unitario * p.cant, cotizable: cabeEn, avisos, contacto: ori.contacto * s * s };
-}
-// Tiempo mínimo para imprimir todas las unidades con las máquinas disponibles (reparto voraz: la más larga a la máquina más libre)
-function horasProduccion(lineas) {
-  let max = 0;
-  for (const tecId of Object.keys(CONFIG.tecnologias)) {
-    const n = Math.max(1, CONFIG.tecnologias[tecId].impresoras || 1);
-    const trabajos = [];
-    for (const { p, r } of lineas) if (p.tec === tecId && r.cotizable) for (let i = 0; i < p.cant; i++) trabajos.push(r.horasUnidad);
-    trabajos.sort((a, b) => b - a);
-    const carga = new Array(n).fill(0);
-    for (const h of trabajos) { let k = 0; for (let i = 1; i < n; i++) if (carga[i] < carga[k]) k = i; carga[k] += h; }
-    max = Math.max(max, ...carga);
-  }
-  return max;
-}
-function plazoEntrega(e, t) {
-  const dias = Math.ceil(t.horasProd / CONFIG.horasProduccionDia);
-  const min = Math.max(e.diasMin, dias + e.margen);
-  const max = Math.max(e.diasMax, min + (e.diasMax - e.diasMin));
-  const ajustado = t.piezas > 0 && min > e.diasMin;
-  return { min, max, ajustado, texto: ajustado ? `${min}–${max} días hábiles` : e.plazo };
-}
-function calcularPedido() {
-  const entrega = CONFIG.entregas.find((e) => e.id === state.entrega);
-  const t = { material: 0, maquina: 0, acabado: 0, horas: 0, descuento: 0, urgencia: 0, piezas: 0, lineas: [], manuales: 0 };
-  for (const p of state.parts) {
-    const r = calcular(p);
-    t.lineas.push({ p, r });
-    if (!r.cotizable) { t.manuales++; continue; }
-    const bruto = r.base * p.cant;
-    t.material += r.cMaterial * p.cant; t.maquina += r.cMaquina * p.cant; t.acabado += r.cAcabado * p.cant;
-    t.horas += r.horasUnidad * p.cant; t.piezas += p.cant;
-    t.descuento += bruto * r.desc;
-    t.urgencia += bruto * (1 - r.desc) * (entrega.factor - 1);
-  }
-  const hay = t.piezas > 0;
-  t.preparacion = hay ? CONFIG.cargoPreparacion : 0;
-  t.prev = t.material + t.maquina + t.acabado - t.descuento + t.urgencia + t.preparacion;
-  t.ajusteMin = hay && t.prev < CONFIG.pedidoMinimo ? CONFIG.pedidoMinimo - t.prev : 0;
-  t.subtotal = t.prev + t.ajusteMin;
-  t.iva = t.subtotal * CONFIG.iva;
-  t.total = t.subtotal + t.iva;
-  t.horasProd = horasProduccion(t.lineas);
-  t.entrega = entrega;
-  t.plazo = plazoEntrega(entrega, t);
-  return t;
-}
+const entregaSel = () => CONFIG.entregas.find((e) => e.id === state.entrega);
+const calcular = (p, ori = p.ori) => calcularPieza(p, CONFIG, entregaSel(), ori);
+const calcularPedido = () => calcularPedidoCon(state.parts, state.entrega, CONFIG);
+// Mientras no haya folio, vista previa local; con folio, lo que resolvió el servidor
+const estadoPrecio = (t) => (state.folio && state.dictamen) || { ...evaluarPrecioFirme(t, CONFIG), vigencia: iso(vig) };
+if (CONFIG.precioFirme && CONFIG.precioFirme.activo) $("pie-precio").textContent = "Si tu pedido cumple los criterios automáticos, el precio es firme; si no, te decimos qué falta revisar.";
 
 // ---------- Orientación ----------
 function evaluar(p, d) {
@@ -1005,7 +822,7 @@ async function manejarArchivos(files) {
       const dm = CONFIG.materiales.find((m) => m.tec === "fdm") || CONFIG.materiales[0];
       const p = {
         id: ++state.seq, nombre: f.name, ext, file: f, tris,
-        geo: { volume: st.volume, area: st.area, triangles: st.triangles, centro: [0, 1, 2].map((i) => (st.min[i] + st.max[i]) / 2) },
+        geo: { volume: st.volume, area: st.area, abierta: st.abierta, triangles: st.triangles, centro: [0, 1, 2].map((i) => (st.min[i] + st.max[i]) / 2) },
         tec: prev ? prev.tec : dm.tec, material: prev ? prev.material : dm.id, color: prev ? prev.color : (dm.colores.includes("negro") ? "negro" : dm.colores[0]),
         calidad: prev ? prev.calidad : "estandar", relleno: prev ? prev.relleno : 20, acabado: prev ? prev.acabado : CONFIG.acabados[0].id,
         unidad: 1, escala: 100, cant: 1
@@ -1131,7 +948,7 @@ function firmaCotizacion() {
 function render() {
   const t = calcularPedido();
   const hay = state.parts.length > 0;
-  if (state.folio && firmaCotizacion() !== state.firmaFolio) { state.folio = null; state.token = null; }
+  if (state.folio && firmaCotizacion() !== state.firmaFolio) { state.folio = null; state.token = null; state.dictamen = null; }
   $("folio").textContent = state.folio || "Al guardar o enviar";
   $("vacia").style.display = hay ? "none" : "";
   $("acciones-piezas").hidden = !hay;
@@ -1176,12 +993,19 @@ function render() {
   document.querySelectorAll("#q-entrega label").forEach((lb) => {
     const e = CONFIG.entregas.find((x) => x.id === lb.querySelector("input").value);
     const sm = lb.querySelector("small");
-    if (e && sm) sm.textContent = plazoEntrega(e, t).texto;
+    if (e && sm) sm.textContent = plazoEntrega(e, t, CONFIG).texto;
   });
   if (t.plazo.ajustado) {
     const hp = Math.round(t.horasProd);
     $("avisos").innerHTML += `<div class="aviso warn"><b>PLAZO AJUSTADO</b><p>Por la cantidad de piezas (≈ ${hp} h de impresión por máquina), la entrega ${t.entrega.nombre.toLowerCase()} se estima en ${t.plazo.texto} en lugar de ${t.entrega.plazo}.</p></div>`;
   }
+
+  const ep = estadoPrecio(t), etq = $("total-firme");
+  etq.hidden = !ep.activo || !hay;
+  etq.className = ep.firme ? "etq ok" : "etq";
+  etq.textContent = ep.firme ? `Precio firme hasta ${ep.vigencia}` : "Precio estimado";
+  if (ep.activo && hay && !ep.firme && ep.motivos.length)
+    $("avisos").innerHTML += `<div class="aviso warn"><b>POR QUÉ NO ES FIRME</b><p>Puedes enviar la solicitud; confirmaremos el precio tras revisar:</p><ul>${ep.motivos.map((m) => `<li>${esc(m)}</li>`).join("")}</ul></div>`;
 
   $("total").textContent = fmt.format(t.total);
   $("total-det").textContent = t.piezas
@@ -1204,12 +1028,18 @@ function detalleCotizacion() {
   const t = calcularPedido();
   return {
     tarifas: CONFIG.tarifasVersion, piezas: t.piezas, subtotal: Math.round(t.subtotal * 100) / 100, iva: Math.round(t.iva * 100) / 100, total: Math.round(t.total * 100) / 100,
-    entrega: `${t.entrega.nombre} (${t.plazo.texto})`, texto: resumenTexto(),
+    entregaId: t.entrega.id, entrega: `${t.entrega.nombre} (${t.plazo.texto})`,
     lineas: t.lineas.map(({ p, r }) => ({
       archivo: p.nombre, tecnologia: r.tec.corto, material: r.mat.nombre, color: CONFIG.colores[p.color].nombre,
       calidad: `${r.cal.nombre} ${r.cal.capa} mm`, relleno: p.tec === "fdm" ? `${p.relleno} %` : "—", acabado: nombreAcabado(p),
       orientacion: nombreOrient(p), medidas: r.size.map((v) => num(v, 1)).join(" × ") + " mm", peso_g: Math.round(r.gramos * 10) / 10,
-      cantidad: p.cant, unitario: r.cotizable ? Math.round(r.unitario * 100) / 100 : null, importe: r.cotizable ? Math.round(r.importe * 100) / 100 : null
+      cantidad: p.cant, unitario: r.cotizable ? Math.round(r.unitario * 100) / 100 : null, importe: r.cotizable ? Math.round(r.importe * 100) / 100 : null,
+      // Con esto el servidor recalcula el precio y comprueba el archivo
+      param: {
+        tec: p.tec, material: p.material, color: p.color, calidad: r.cal.id, relleno: p.relleno, acabado: p.acabado, unidad: p.unidad, escala: p.escala, cant: p.cant,
+        geo: { volume: p.geo.volume, area: p.geo.area, abierta: p.geo.abierta },
+        ori: { R: p.ori.R, size: p.ori.size, ovFdm: p.ori.ovFdm, ovSla: p.ori.ovSla, contacto: p.ori.contacto }
+      }
     }))
   };
 }
@@ -1245,8 +1075,8 @@ async function api(accion, datos, intentos = 2) {
 async function asegurarFolio() {
   if (state.folio || !hayBackend()) return state.folio;
   const r = await api("registrar", { cotizacion: detalleCotizacion() });
-  state.folio = r.folio; state.token = r.token; state.firmaFolio = firmaCotizacion();
-  $("folio").textContent = state.folio;
+  state.folio = r.folio; state.token = r.token; state.dictamen = r.dictamen || null; state.firmaFolio = firmaCotizacion();
+  render();
   return state.folio;
 }
 function leerArchivoB64(file) {
@@ -1268,12 +1098,14 @@ async function imprimir() {
   const logo = document.querySelector(".logo").outerHTML;
   const c = state.cliente;
   const folio = state.folio || "Preliminar";
+  // Sin folio no hay registro en el servidor: el PDF nunca promete un precio firme
+  const firme = !!(state.folio && state.dictamen && state.dictamen.firme);
   const minis = Visor.miniaturas(t.lineas.filter(({ r }) => r.cotizable).map(({ p }) => p));
   const celdaPieza = (p) => minis.has(p.id) ? `<div class="p-pieza"><img src="${minis.get(p.id)}" alt=""><span>${esc(p.nombre)}</span></div>` : esc(p.nombre);
   $("impresion").innerHTML = `
     <div class="p-cab">${logo}<span class="serie">Cotizador 3D</span></div>
     <h1>Cotización de impresión 3D</h1>
-    <p>${state.folio ? `Folio <span class="mono">${state.folio}</span> · ` : "Cotización preliminar sin folio · "}emitida el <span class="mono">${iso(hoy)}</span> · vigente hasta <span class="mono">${iso(vig)}</span>${c && c.nombre ? `<br>Para: ${esc(c.nombre)}${c.empresa ? ", " + esc(c.empresa) : ""}` : ""}</p>
+    <p>${state.folio ? `Folio <span class="mono">${state.folio}</span> · ` : "Cotización preliminar sin folio · "}emitida el <span class="mono">${iso(hoy)}</span> · vigente hasta <span class="mono">${firme ? state.dictamen.vigencia : iso(vig)}</span>${firme ? " · <strong>Precio firme</strong>" : ""}${c && c.nombre ? `<br>Para: ${esc(c.nombre)}${c.empresa ? ", " + esc(c.empresa) : ""}` : ""}</p>
     <table>
       <thead><tr><th>Pieza</th><th>Material y color</th><th>Calidad</th><th>Acabado</th><th class="num">Medidas (mm)</th><th class="num">Cant.</th><th class="num">P. unitario</th><th class="num">Importe</th></tr></thead>
       <tbody>${t.lineas.map(({ p, r }) => `<tr><td>${celdaPieza(p)}</td><td>${esc(r.mat.nombre)},${esc(CONFIG.colores[p.color].nombre)}</td><td>${esc(r.cal.nombre)} ${r.cal.capa} mm${p.tec === "fdm" ? ` · ${p.relleno} %` : ""}</td><td>${esc(nombreAcabado(p))}</td><td class="num">${r.size.map((v) => num(v, 1)).join(" × ")}</td><td class="num">${p.cant}</td><td class="num">${r.cotizable ? fmt.format(r.unitario) : "Manual"}</td><td class="num">${r.cotizable ? fmt.format(r.importe) : "—"}</td></tr>`).join("")}</tbody>
@@ -1285,7 +1117,7 @@ async function imprimir() {
       <div><span>IVA ${Math.round(CONFIG.iva * 100)} %</span><span class="mono">${fmt.format(t.iva)}</span></div>
       <div><span>Total</span><span class="mono">${fmt.format(t.total)}</span></div>
     </div>
-    <p class="p-notas">Entrega ${t.entrega.nombre.toLowerCase()}: ${t.plazo.texto} a partir de la confirmación del pedido. Precios en ${CONFIG.moneda}. Cotización generada automáticamente a partir del modelo digital; el precio final se confirma tras la revisión técnica del archivo.${t.manuales ? " Las piezas marcadas como «Manual» se cotizan por separado." : ""}</p>
+    <p class="p-notas">Entrega ${t.entrega.nombre.toLowerCase()}: ${t.plazo.texto} a partir de la confirmación del pedido. Precios en ${CONFIG.moneda}. ${firme ? "Precio firme durante la vigencia para estos archivos, cantidades y parámetros; aplica si el archivo entregado coincide con el cotizado y no se piden requisitos especiales." : "Cotización generada automáticamente a partir del modelo digital; el precio final se confirma tras la revisión técnica del archivo."}${t.manuales ? " Las piezas marcadas como «Manual» se cotizan por separado." : ""}</p>
     <div class="p-caj">
       <div>${logo}</div>
       <div><span class="caj-etq">Documento</span>Cotización</div>
@@ -1302,8 +1134,25 @@ $("ex-pdf").addEventListener("click", imprimir);
 // ---------- Solicitud de producción ----------
 const dlg = $("dlg");
 function vistaDlg(v) { $("dlg-form").hidden = v !== "form"; $("dlg-progreso").hidden = v !== "progreso"; $("dlg-exito").hidden = v !== "exito"; }
+function renderAceptacion() {
+  const t = calcularPedido();
+  // Se evalúa de nuevo: un envío anterior pudo dejar un dictamen que dependía de estas casillas
+  const ofrece = hayBackend() && evaluarPrecioFirme(t, CONFIG).firme, firme = ofrece && !$("s-especial").checked;
+  $("s-firme").hidden = !ofrece;
+  $("s-acepta-wrap").hidden = !firme;
+  $("s-notas-ayuda").hidden = !firme;
+  $("s-notas").placeholder = firme ? "Referencia, horario de contacto, fecha límite…" : "Tolerancias, uso de la pieza, esfuerzos que soporta, fecha límite…";
+  $("s-acepta").required = firme;
+  $("s-acepta-txt").textContent = `Revisé medidas, material y cantidades, y acepto el precio firme de ${fmt.format(t.total)} con IVA.`;
+  $("s-intro").textContent = firme
+    ? "Tu precio es firme: no necesita confirmación. Enviaremos tu pedido y tus archivos a nuestro equipo y te contactaremos para coordinar el pago e iniciar la producción."
+    : "Enviaremos tu cotización y tus archivos a nuestro equipo. Revisamos el modelo y te confirmamos precio y fecha de entrega.";
+}
+$("s-especial").addEventListener("change", renderAceptacion);
 $("btn-solicitar").addEventListener("click", () => {
   vistaDlg("form");
+  $("s-acepta").checked = false;
+  renderAceptacion();
   $("s-error").innerHTML = "";
   const online = hayBackend();
   $("s-enviar").hidden = !online;
@@ -1322,6 +1171,8 @@ dlg.addEventListener("cancel", (e) => { if (!$("dlg-progreso").hidden) e.prevent
 
 function leerCliente() {
   state.cliente = Object.fromEntries(["nombre", "empresa", "correo", "tel", "notas"].map((k) => [k, $("s-" + k).value.trim()]));
+  state.cliente.especial = !$("s-firme").hidden && $("s-especial").checked;
+  state.cliente.acepta = !$("s-acepta-wrap").hidden && $("s-acepta").checked;
   for (const id of ["s-nombre", "s-correo"]) { const el = $(id); if (!el.checkValidity()) { el.reportValidity(); return false; } }
   return true;
 }
@@ -1344,6 +1195,7 @@ $("s-correo-btn").addEventListener("click", () => {
 
 $("s-enviar").addEventListener("click", async () => {
   if (!leerCliente()) return;
+  if ($("s-acepta").required && !$("s-acepta").checked) { $("s-acepta").reportValidity(); return; }
   if ($("s-sitio").value) return; // trampa para bots
   const lista = $("pasos-envio");
   const pasos = [{ id: "reg", txt: "Registrar solicitud" }, ...state.parts.map((p, i) => ({ id: "f" + i, txt: `Subir ${p.nombre}`, p })), { id: "fin", txt: "Notificar al equipo" }];
@@ -1355,7 +1207,7 @@ $("s-enviar").addEventListener("click", async () => {
   try {
     marca("reg", "activo", "En curso");
     const r = await api("crear", { folio: state.folio, token: state.token, cliente: state.cliente, cotizacion: detalleCotizacion() });
-    state.folio = r.folio; state.token = r.token; state.firmaFolio = firmaCotizacion();
+    state.folio = r.folio; state.token = r.token; state.dictamen = r.dictamen || null; state.firmaFolio = firmaCotizacion();
     $("folio").textContent = state.folio;
     marca("reg", "hecho", state.folio);
     for (let i = 0; i < state.parts.length; i++) {
@@ -1363,12 +1215,14 @@ $("s-enviar").addEventListener("click", async () => {
       if (p.file.size > CONFIG.backend.maxArchivoMB * 1048576) { omitidos.push(p.nombre); marca(paso, "error", "Muy grande"); continue; }
       marca(paso, "activo", "Subiendo");
       const b64 = await leerArchivoB64(p.file);
-      await api("archivo", { folio: state.folio, token: state.token, nombre: p.nombre, b64 });
+      await api("archivo", { folio: state.folio, token: state.token, nombre: p.nombre, indice: i, b64 });
       marca(paso, "hecho", "Listo");
     }
     paso = "fin";
     marca("fin", "activo", "En curso");
-    await api("finalizar", { folio: state.folio, token: state.token, omitidos });
+    const fin = await api("finalizar", { folio: state.folio, token: state.token, omitidos });
+    state.dictamen = fin.dictamen || null;
+    render();
     marca("fin", "hecho", "Listo");
   } catch (e) {
     console.error(e);
@@ -1379,7 +1233,10 @@ $("s-enviar").addEventListener("click", async () => {
   }
   const t = calcularPedido();
   $("ex-folio").textContent = state.folio;
-  $("ex-texto").textContent = `Recibimos tu solicitud y tus archivos. Te enviamos una copia a ${state.cliente.correo}; nuestro equipo revisará el modelo y te confirmará precio y fecha de entrega.`;
+  const dic = state.dictamen || { firme: false, motivos: [] };
+  $("ex-texto").textContent = dic.firme
+    ? `Precio confirmado: ${fmt.format(t.total)} con IVA, firme hasta ${dic.vigencia}. Te enviamos una copia a ${state.cliente.correo} y te contactaremos para coordinar el pago e iniciar la producción.`
+    : `Recibimos tu solicitud y tus archivos. Te enviamos una copia a ${state.cliente.correo}; nuestro equipo te confirmará precio y fecha de entrega.` + (dic.motivos.length ? ` Vamos a revisar: ${dic.motivos.join(" ")}` : "");
   $("ex-omitidos").textContent = omitidos.length ? `No se subieron por tamaño: ${omitidos.join(", ")}. Te contactaremos para recibirlos.` : "";
   const wa = CONFIG.contacto.whatsapp;
   const exWa = $("ex-whatsapp");
